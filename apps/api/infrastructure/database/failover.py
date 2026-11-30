@@ -14,6 +14,7 @@ mirror prunes rows the primary does not have). The owner clears the record with
 """
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -25,6 +26,15 @@ from apps.api.instance_settings import get_setting, set_setting
 from apps.api.models import InstanceSetting
 
 FAILOVER_KEY = "database_failover"
+
+# A shared Supabase pooler host is aws-<cluster index>-<region>.pooler.supabase.com.
+# The index is a cluster, not part of the region name, and it cannot be derived
+# from the region: a project lives on exactly one of them and the others answer
+# "tenant/user not found". Changing it is a one-line fix nobody remembers, so a
+# pooler URL is followed across the indexes when the tenant is not on the first.
+POOLER_HOST = re.compile(r"^aws-(?P<index>\d+)-(?P<region>[a-z0-9-]+)\.pooler\.supabase\.com$")
+POOLER_INDEXES = (0, 1, 2, 3)
+TENANT_LOOKUP_ERRORS = ("tenant/user", "tenant or user")
 
 
 class DatabaseUnavailableError(RuntimeError):
@@ -51,6 +61,51 @@ def _with_connect_timeout(url: str, timeout_seconds: float) -> str:
     if "connect_timeout" not in query:
         query["connect_timeout"] = str(max(1, int(timeout_seconds)))
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def _alternate_pooler_urls(url: str) -> list[str]:
+    """The same Supabase pooler URL tried on the other cluster indexes."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    match = POOLER_HOST.match(host)
+    if match is None:
+        return []
+    netloc = parts.netloc
+    return [
+        urlunsplit(
+            parts._replace(
+                netloc=netloc.replace(
+                    host, f"aws-{index}-{match.group('region')}.pooler.supabase.com", 1
+                )
+            )
+        )
+        for index in POOLER_INDEXES
+        if str(index) != match.group("index")
+    ]
+
+
+def _is_pooler_url(url: str) -> bool:
+    return POOLER_HOST.match(urlsplit(url).hostname or "") is not None
+
+
+def _is_tenant_lookup_error(error: str) -> bool:
+    lowered = error.lower()
+    return any(marker in lowered for marker in TENANT_LOOKUP_ERRORS)
+
+
+def _usable(url: str, timeout_seconds: float, probe) -> tuple[str | None, str]:
+    """Probe a database and return (error, url to actually use).
+
+    A pooler that answers "tenant/user not found" has the wrong cluster index,
+    not wrong credentials, so the other indexes are probed before giving up.
+    """
+    error = probe(url, timeout_seconds)
+    if error is None or not _is_tenant_lookup_error(error):
+        return error, url
+    for candidate in _alternate_pooler_urls(url):
+        if probe(candidate, timeout_seconds) is None:
+            return None, candidate
+    return error, url
 
 
 def probe_database(url: str, timeout_seconds: float = 10) -> str | None:
@@ -137,20 +192,37 @@ def resolve_database(
     if not standby_url or standby_url == primary_url:
         return DatabaseChoice(url=primary_url, standby_url="")
 
+    seen: dict[str, str | None] = {}
+
+    def cached_probe(url: str, seconds: float = timeout_seconds) -> str | None:
+        # The standby is probed here and, when the primary is down, again below;
+        # each host is only really connected once.
+        if url not in seen:
+            seen[url] = probe(url, seconds)
+        return seen[url]
+
+    if _is_pooler_url(standby_url):
+        # The primary carries the writes while it is healthy, but the mirror
+        # copies into this URL, so it must point at the cluster that hosts the
+        # tenant just as much as during a failover.
+        standby_error, resolved = _usable(standby_url, timeout_seconds, cached_probe)
+        if standby_error is None:
+            standby_url = resolved
+
     recorded = read_marker(standby_url)
     if recorded:
         return DatabaseChoice(
             url=standby_url, standby_url="", failover=True, reason=recorded, sticky=True
         )
 
-    error = probe(primary_url, timeout_seconds)
+    error, primary = _usable(primary_url, timeout_seconds, cached_probe)
     if error is None:
-        return DatabaseChoice(url=primary_url, standby_url=standby_url)
+        return DatabaseChoice(url=primary, standby_url=standby_url)
 
-    standby_error = probe(standby_url, timeout_seconds)
+    standby_error, standby = _usable(standby_url, timeout_seconds, cached_probe)
     if standby_error is not None:
         raise DatabaseUnavailableError(
             "Neither database answered. Primary: "
             f"{error[:300]} Standby: {standby_error[:300]}"
         )
-    return DatabaseChoice(url=standby_url, standby_url="", failover=True, reason=error[:300])
+    return DatabaseChoice(url=standby, standby_url="", failover=True, reason=error[:300])

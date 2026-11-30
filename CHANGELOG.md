@@ -6,6 +6,12 @@ All notable changes to Auralith are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A Supabase standby on the shared pooler no longer fails the deploy when its
+  `aws-<n>` cluster index is wrong: `tenant/user ... not found` makes the startup probe
+  try the other indexes of the same region instead of giving up.
+
 ### Added
 
 - Full-screen now-playing view in the style of a streaming app: large artwork, scrubable

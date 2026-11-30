@@ -98,6 +98,70 @@ def test_the_failover_record_lives_in_the_standby(databases):
     assert clear_failover(standby_url) is False
 
 
+POOLER_STANDBY = (
+    "postgresql://postgres.ref:secret@aws-0-eu-west-1.pooler.supabase.com:5432/postgres"
+)
+TENANT_MISSING = "FATAL: (ENOTFOUND) tenant/user postgres.ref not found"
+
+
+def test_the_pooler_cluster_index_is_followed_when_the_tenant_is_elsewhere(databases):
+    # aws-<n> is a cluster index, not part of the region: the tenant answers on
+    # exactly one of them and the others report "tenant/user not found".
+    probed = []
+
+    def probe(url, _timeout=0):
+        probed.append(url)
+        return None if "aws-1-eu-west-1.pooler.supabase.com" in url else TENANT_MISSING
+
+    choice = resolve_database(UNREACHABLE, POOLER_STANDBY, probe=probe)
+
+    assert choice.url == POOLER_STANDBY.replace("aws-0", "aws-1")
+    assert choice.failover is True
+    assert UNREACHABLE in probed
+
+
+def test_the_mirror_target_uses_the_cluster_that_hosts_the_tenant(databases):
+    primary_url, _ = databases
+
+    def probe(url, _timeout=0):
+        if url.startswith("sqlite"):
+            return None
+        return None if "aws-1-eu-west-1.pooler.supabase.com" in url else TENANT_MISSING
+
+    choice = resolve_database(primary_url, POOLER_STANDBY, probe=probe)
+
+    assert choice.url == primary_url
+    assert choice.standby_url == POOLER_STANDBY.replace("aws-0", "aws-1")
+
+
+def test_a_pooler_that_knows_no_index_keeps_the_original_error(databases):
+    probed = []
+
+    def probe(url, _timeout=0):
+        probed.append(url)
+        return TENANT_MISSING
+
+    with pytest.raises(DatabaseUnavailableError) as raised:
+        resolve_database(UNREACHABLE, POOLER_STANDBY, probe=probe)
+
+    assert "tenant/user" in str(raised.value)
+    # Every cluster index of the region is tried before giving up.
+    assert len([url for url in probed if "pooler.supabase.com" in url]) == 4
+
+
+def test_a_host_that_is_not_a_pooler_is_never_rewritten(databases):
+    probed = []
+
+    def probe(url, _timeout=0):
+        probed.append(url)
+        return "connection refused"
+
+    with pytest.raises(DatabaseUnavailableError):
+        resolve_database(UNREACHABLE, "postgresql://u:p@db.example.com:5432/x", probe=probe)
+
+    assert probed == [UNREACHABLE, "postgresql://u:p@db.example.com:5432/x"]
+
+
 def test_the_direct_supabase_host_is_reported_instead_of_connecting():
     # db.<ref>.supabase.co is IPv6-only, so the prober must explain the pooler
     # instead of hanging until its timeout.
