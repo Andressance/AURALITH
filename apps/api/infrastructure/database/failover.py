@@ -26,6 +26,10 @@ from apps.api.instance_settings import get_setting, set_setting
 from apps.api.models import InstanceSetting
 
 FAILOVER_KEY = "database_failover"
+# instance_settings.value is a 255-character column. A whole psycopg connection
+# error does not fit, and the failed insert used to leave the failover
+# unrecorded with only a traceback in the log.
+FAILOVER_REASON_LIMIT = 180
 
 # A shared Supabase pooler host is aws-<cluster index>-<region>.pooler.supabase.com.
 # The index is a cluster, not part of the region name, and it cannot be derived
@@ -148,7 +152,10 @@ def read_failover_marker(url: str) -> str | None:
 def mark_failover(url: str, reason: str) -> str:
     """Remember on the standby that the primary was not answering."""
     value = json.dumps(
-        {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "reason": reason[:400]}
+        {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "reason": reason[:FAILOVER_REASON_LIMIT],
+        }
     )
     provider = SQLAlchemyDatabaseProvider(url)
     try:

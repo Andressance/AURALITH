@@ -171,3 +171,16 @@ def test_the_direct_supabase_host_is_reported_instead_of_connecting():
 
     assert error is not None
     assert "pooler" in error
+
+
+def test_the_stored_failover_fits_the_settings_column(databases):
+    # instance_settings.value holds 255 characters, so the whole connection
+    # error cannot be stored: the insert used to fail and the failover was lost.
+    _, standby_url = databases
+    reason = "connection to server failed: Network is unreachable " * 20
+
+    mark_failover(standby_url, reason)
+
+    stored = read_failover_marker(standby_url)
+    assert json.loads(stored)["reason"].startswith("connection to server failed")
+    assert len(stored) <= 255

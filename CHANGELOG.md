@@ -8,6 +8,12 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Fixed
 
+- A database created before Alembic kept the columns it started with, so a deploy that
+  had to run on the Supabase standby died with `column users.display_name does not
+  exist`: a new migration now adds the tables and columns the models have and the
+  database is missing.
+- The recorded failover fits `instance_settings.value` again, so a long connection error
+  no longer makes the marker insert fail.
 - A Supabase standby on the shared pooler no longer fails the deploy when its
   `aws-<n>` cluster index is wrong: `tenant/user ... not found` makes the startup probe
   try the other indexes of the same region instead of giving up.
