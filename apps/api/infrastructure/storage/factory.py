@@ -12,6 +12,13 @@ once (replicated writes, fallback reads)::
 Each entry only needs ``type``; any field left out falls back to the provider's
 own environment variables. ``AURALITH_STORAGE_PROVIDER`` keeps working for a
 single backend.
+
+``AURALITH_STORAGE_MODE`` selects what several backends do together:
+
+- ``mirror`` (default): every upload is copied to every backend.
+- ``failover``: the first backend that accepts keeps it; the rest are read replicas.
+- ``balance``: each upload goes to the backend holding the fewest objects, so the
+  library is split instead of duplicated and both quotas last longer.
 """
 
 import json
@@ -75,6 +82,12 @@ def local_storage_root(provider):
     return None
 
 
+def _spec_type(spec) -> str:
+    if isinstance(spec, str):
+        return spec.strip().lower()
+    return str(spec.get("type", "")).strip().lower()
+
+
 def build_storage_provider(default_local_root):
     raw = os.getenv("AURALITH_STORAGE_PROVIDERS", "").strip()
     if not raw:
@@ -94,4 +107,6 @@ def build_storage_provider(default_local_root):
     if len(providers) == 1:
         return providers[0]
     mirror = os.getenv("AURALITH_STORAGE_MIRROR", "true").strip().lower() != "false"
-    return MultiStorageProvider(providers, mirror=mirror)
+    mode = os.getenv("AURALITH_STORAGE_MODE", "").strip().lower() or None
+    labels = [_spec_type(spec) for spec in specs]
+    return MultiStorageProvider(providers, mirror=mirror, labels=labels, mode=mode)

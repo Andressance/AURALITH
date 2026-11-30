@@ -64,6 +64,10 @@ class Track(Base):
     sha256 = Column(String, unique=False, nullable=False, index=True)
     file_name = Column(String, nullable=False)
     stored_path = Column(String, nullable=False)
+    # Which storage backend holds this file when the library is split across
+    # several quotas. NULL on rows stored before the split (readable anyway,
+    # because reads fall back to every backend).
+    storage_provider = Column(String(40), nullable=True)
     mime_type = Column(String, nullable=False)
     cover_path = Column(String)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))

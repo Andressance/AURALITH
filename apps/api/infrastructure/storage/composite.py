@@ -1,30 +1,97 @@
 """Storage fan-out across several backends.
 
-Providers are ordered. Uploads go to every provider (a replica per backend) and
-reads try them in turn, so one dead or full backend does not take the library
-down. With mirroring disabled the first provider that accepts the write wins and
-the rest are only a fallback for later reads.
+Three modes, chosen with ``AURALITH_STORAGE_MODE``:
 
-All providers share the same key namespace, so a key stored by any of them can be
-served by any other without touching the database.
+``mirror``
+    Every upload is written to every provider (a replica per backend); reads try
+    them in turn, so one dead or full backend does not take the library down.
+``failover``
+    Uploads go to the first provider that accepts and the rest are only a
+    fallback for later reads (what ``AURALITH_STORAGE_MIRROR=false`` used to do).
+``balance``
+    Every upload goes to a single provider: the one holding the fewest objects.
+    Songs are spread across the backends instead of duplicated, so storage and
+    playback bandwidth are split between quotas. When the chosen backend is full
+    or down the next least-loaded one takes the write.
+
+Reads always try the provider that last served a key first, then the others, so a
+key stored by any backend can be streamed without touching the database and a
+quota-exhausted backend is skipped automatically.
 """
 
 import logging
+import mimetypes
 import threading
 
 logger = logging.getLogger(__name__)
 
+MODES = {"mirror", "failover", "balance"}
+
 
 class MultiStorageProvider:
-    def __init__(self, providers, mirror: bool = True):
+    def __init__(self, providers, mirror: bool = True, labels=None, mode: str | None = None):
         providers = list(providers)
         if not providers:
             raise RuntimeError("MultiStorageProvider needs at least one provider")
         self.providers = providers
         self.mirror = bool(mirror)
+        self.mode = (mode or ("mirror" if self.mirror else "failover")).strip().lower()
+        if self.mode not in MODES:
+            raise RuntimeError(
+                f"Unknown storage mode '{self.mode}'; use one of: {', '.join(sorted(MODES))}"
+            )
+        self.labels = self._unique_labels(labels or [type(p).__name__ for p in providers])
+        self._load = {label: 0 for label in self.labels}
+        self._sources: dict[str, int] = {}
         self._hints: dict[str, int] = {}
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _unique_labels(candidates) -> list[str]:
+        labels = []
+        for index, value in enumerate(candidates):
+            label = str(value or f"provider-{index + 1}").strip().lower()
+            if label in labels:
+                label = f"{label}-{index + 1}"
+            labels.append(label)
+        return labels
+
+    # -- load accounting ---------------------------------------------------
+    def seed(self, loads: dict[str, int]) -> None:
+        """Start the balance counters from what is already stored in the database."""
+        with self._lock:
+            for label, count in (loads or {}).items():
+                if label in self._load:
+                    self._load[label] = max(0, int(count))
+                    continue
+                # A label stored by an old configuration (provider removed or renamed)
+                # still counts towards the busiest backend so it can be rebalanced.
+                self._load.setdefault(label, max(0, int(count)))
+
+    def usage(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._load)
+
+    def least_loaded_index(self) -> int:
+        with self._lock:
+            return min(
+                range(len(self.providers)),
+                key=lambda index: (self._load.get(self.labels[index], 0), index),
+            )
+
+    def most_loaded_label(self) -> str:
+        with self._lock:
+            return max(self._load.items(), key=lambda item: (item[1], item[0]))[0]
+
+    def locate(self, key: str) -> str | None:
+        """Label of the backend that stored (or last served) this key, if known."""
+        with self._lock:
+            index = self._hints.get(key)
+            if index is None or not 0 <= index < len(self.providers):
+                return None
+            return self.labels[index]
+
+    # -- ordering ----------------------------------------------------------
     def _ordered(self, key: str):
         with self._lock:
             hint = self._hints.get(key, 0)
@@ -43,24 +110,43 @@ class MultiStorageProvider:
         with self._lock:
             self._hints[key] = index
 
+    def _count(self, index: int, delta: int = 1) -> None:
+        with self._lock:
+            label = self.labels[index]
+            self._load[label] = max(0, self._load.get(label, 0) + delta)
+
+    # -- writes ------------------------------------------------------------
     def upload(self, key: str, content: bytes, content_type: str) -> str:
+        if self.mode == "balance":
+            with self._lock:
+                order = sorted(
+                    range(len(self.providers)),
+                    key=lambda index: (self._load.get(self.labels[index], 0), index),
+                )
+            single = True
+        else:
+            order = list(range(len(self.providers)))
+            single = not self.mirror
         failures = []
         written = 0
-        for provider in self.providers:
+        for index in order:
+            provider = self.providers[index]
             try:
                 provider.upload(key, content, content_type)
             except Exception as error:  # noqa: BLE001 - one backend must not block the rest
                 failures.append(error)
                 logger.warning(
-                    "Storage provider %s could not store %s: %s",
+                    "Storage provider %s (%s) could not store %s: %s",
+                    self.labels[index],
                     type(provider).__name__,
                     key,
                     error,
                 )
                 continue
             written += 1
+            self._count(index)
             self._remember(key, provider)
-            if not self.mirror:
+            if single:
                 break
         if not written:
             if failures:
@@ -136,6 +222,54 @@ class MultiStorageProvider:
                     error,
                 )
         with self._lock:
-            self._hints.pop(key, None)
+            index = self._hints.pop(key, None)
+            self._sources.pop(key, None)
+        if index is not None and 0 <= index < len(self.providers):
+            self._count(index, -1)
         if first_error is not None:
             raise first_error
+
+    # -- moves -------------------------------------------------------------
+    def move(self, key: str, target_index: int) -> str:
+        """Copy one object to a single backend, verify it and drop the other copies.
+
+        Used to rebalance a library between quotas. The object is read through the
+        normal fallback, so it works whether the current copy is on one backend or
+        on several.
+        """
+        if not 0 <= target_index < len(self.providers):
+            raise RuntimeError(f"Invalid storage target {target_index}")
+        target = self.providers[target_index]
+        size = self.size(key)
+        with self.open(key) as source:
+            content = source.read(size + 1)
+        if len(content) != size:
+            raise RuntimeError(f"Incomplete read while moving {key}")
+        content_type = mimetypes.guess_type(key)[0] or "application/octet-stream"
+        target.upload(key, content, content_type)
+        if target.size(key) != size:
+            raise RuntimeError(f"Size mismatch after moving {key}")
+        previous = None
+        with self._lock:
+            previous = self._hints.get(key)
+        for index, provider in enumerate(self.providers):
+            if index == target_index:
+                continue
+            try:
+                provider.delete(key)
+            except FileNotFoundError:
+                continue
+            except Exception as error:  # noqa: BLE001 - the copy on target is safe
+                logger.warning(
+                    "Could not remove %s from %s after moving it: %s",
+                    key,
+                    self.labels[index],
+                    error,
+                )
+        with self._lock:
+            self._hints[key] = target_index
+            self._sources[key] = target_index
+        if previous is not None and previous != target_index and 0 <= previous < len(self.providers):
+            self._count(previous, -1)
+        self._count(target_index)
+        return self.labels[target_index]

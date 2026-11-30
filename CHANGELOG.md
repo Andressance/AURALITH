@@ -29,6 +29,19 @@ All notable changes to Auralith are documented here. The format follows
 - The listening history can be exported as CSV and trimmed from the profile page: older
   than 90 days, older than a year, or everything. `GET /api/stats/plays/export` and
   `DELETE /api/stats/plays` back those buttons.
+- Library storage can be split between quotas: `AURALITH_STORAGE_MODE=balance` sends each
+  new song to the backend holding the fewest songs instead of copying it to all of them,
+  so storage and playback bandwidth are shared between Neon and Supabase. A full backend
+  is skipped and the next one takes the upload. Reads still fall back to every backend.
+- `GET /api/maintenance/storage/usage` reports how the library is split and
+  `POST /api/maintenance/storage/move?count=20` moves songs from the busiest backend to
+  the emptiest one, verifying each copy before deleting the old one.
+- Optional standby database with `AURALITH_DB_STANDBY_URL`: every table is copied to a
+  second PostgreSQL (rows inserted, updated and removed to match), on a timer and on
+  `POST /api/maintenance/db/sync`. Failover is pointing `AURALITH_DB_URL` at the standby
+  and restarting, so an exhausted database quota no longer takes accounts and sessions
+  down with it.
+- `tracks.storage_provider` records which quota holds each file.
 
 ### Fixed
 

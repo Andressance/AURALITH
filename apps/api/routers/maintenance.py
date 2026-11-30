@@ -1,4 +1,4 @@
-"""Owner backup and restore endpoints (local storage and SQLite only)."""
+"""Owner backup, restore, storage rebalancing and standby database sync."""
 
 import logging
 import shutil
@@ -9,19 +9,124 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from apps.api.deps import current_user, db_session, require_owner
-from apps.api.models import User
+from apps.api.models import Track, User
+from apps.api.infrastructure.storage.composite import MultiStorageProvider
 from apps.api.infrastructure.storage.factory import local_storage_root
-from apps.api.runtime import BASE_DIR, database, engine, storage
+from apps.api.runtime import BASE_DIR, database, db_mirror, engine, storage
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _multi_storage() -> MultiStorageProvider:
+    if not isinstance(storage, MultiStorageProvider):
+        raise HTTPException(
+            status_code=400,
+            detail="Splitting storage requires AURALITH_STORAGE_PROVIDERS with two or more backends",
+        )
+    return storage
+
+
+def _database_usage(db: Session) -> dict[str, int]:
+    rows = db.execute(
+        select(Track.storage_provider, func.count(Track.id)).group_by(Track.storage_provider)
+    ).all()
+    return {(label or "unknown"): count for label, count in rows}
+
+
+@router.get("/api/maintenance/storage/usage")
+def storage_usage(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """How the library is split between storage quotas."""
+    require_owner(user)
+    if not isinstance(storage, MultiStorageProvider):
+        return {"mode": "single", "providers": [], "usage": _database_usage(db)}
+    return {
+        "mode": storage.mode,
+        "providers": storage.labels,
+        "usage": _database_usage(db),
+        "session_usage": storage.usage(),
+        "next_target": storage.labels[storage.least_loaded_index()],
+    }
+
+
+@router.post("/api/maintenance/storage/move")
+def move_storage(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+    count: Annotated[int, Query(ge=1, le=50)] = 10,
+):
+    """Move songs from the busiest backend to the emptiest one.
+
+    Use it when one quota is nearly exhausted: the files are copied to the other
+    backend, verified and removed from the old one. Songs stored before the split
+    (no recorded backend) are candidates too.
+    """
+    require_owner(user)
+    combined = _multi_storage()
+    target_index = combined.least_loaded_index()
+    target_label = combined.labels[target_index]
+    counts = _database_usage(db)
+    known = {label: value for label, value in counts.items() if label != "unknown"}
+    busiest = max(known, key=known.get) if known else None
+    statement = select(Track).where(Track.stored_path.isnot(None))
+    if busiest:
+        statement = statement.where(
+            or_(Track.storage_provider == busiest, Track.storage_provider.is_(None))
+        )
+    else:
+        statement = statement.where(Track.storage_provider.is_(None))
+    candidates = [
+        track
+        for track in db.scalars(statement.limit(count)).all()
+        if track.storage_provider != target_label
+    ]
+    moved = []
+    failed = []
+    for track in candidates:
+        try:
+            label = combined.move(track.stored_path, target_index)
+        except Exception as error:  # noqa: BLE001 - report and keep the rest
+            logger.warning("Could not move track %s: %s", track.id, error)
+            failed.append({"id": track.id, "error": str(error)[:200]})
+            continue
+        track.storage_provider = label
+        db.commit()
+        moved.append(track.id)
+    return {
+        "moved": moved,
+        "failed": failed,
+        "from": busiest,
+        "to": target_label,
+        "usage": _database_usage(db),
+    }
+
+
+@router.post("/api/maintenance/db/sync")
+def sync_standby_database(user: Annotated[User, Depends(current_user)]):
+    """Copy the whole database to AURALITH_DB_STANDBY_URL now."""
+    require_owner(user)
+    if db_mirror is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Set AURALITH_DB_STANDBY_URL to keep a standby database in sync",
+        )
+    try:
+        return db_mirror.sync()
+    except Exception as error:  # noqa: BLE001 - surface the real cause to the owner
+        logger.exception("Standby database sync failed")
+        raise HTTPException(status_code=502, detail=f"Standby sync failed: {error}") from error
+
 
 @router.get("/api/backup")
 def create_backup(user: Annotated[User, Depends(current_user)]):

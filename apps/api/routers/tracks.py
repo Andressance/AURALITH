@@ -66,6 +66,8 @@ async def upload_track(
     stored_name = f"{digest}{suffix}"
     try:
         stored_key = storage.upload(stored_name, content, ALLOWED_SUFFIXES[suffix])
+        locate = getattr(storage, "locate", None)
+        storage_provider = locate(stored_key) if callable(locate) else None
     except Exception as error:
         code = getattr(error, "response", {}).get("Error", {}).get("Code")
         if code in {"401", "403", "InvalidAccessKeyId", "SignatureDoesNotMatch"}:
@@ -153,6 +155,7 @@ async def upload_track(
         sha256=digest,
         file_name=clean_metadata(Path(file.filename or "").name, stored_name) or stored_name,
         stored_path=stored_key,
+        storage_provider=storage_provider,
         mime_type=ALLOWED_SUFFIXES[suffix],
         cover_path=cover_path,
     )

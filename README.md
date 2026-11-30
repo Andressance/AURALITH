@@ -45,7 +45,8 @@ The backend is not coupled to Supabase or to a local installation:
 - Set `AURALITH_STORAGE_PROVIDER=local` for filesystem storage.
 - Set `AURALITH_STORAGE_PROVIDER=supabase` and provide `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_STORAGE_BUCKET` for Supabase Storage. `SUPABASE_SERVICE_ROLE_KEY` remains accepted only as deprecated compatibility.
 - Set `AURALITH_STORAGE_PROVIDER=gdrive` with `AURALITH_GDRIVE_CLIENT_ID`, `AURALITH_GDRIVE_CLIENT_SECRET`, `AURALITH_GDRIVE_REFRESH_TOKEN`, and `AURALITH_GDRIVE_FOLDER_ID` to keep audio and artwork in a folder of your own Google Drive. Playback streams with HTTP Range, so seeking works without copying files to the server. The ZIP backup only covers SQLite plus local storage.
-- Set `AURALITH_STORAGE_PROVIDERS` to a JSON list such as `[{"type":"gdrive"},{"type":"neon"}]` to run several backends at once: writes are mirrored to every provider, reads fall back to the next one when a backend is down or missing the object, and `AURALITH_STORAGE_MIRROR=false` writes only to the first backend that accepts. This replicates the media, not the database.
+- Set `AURALITH_STORAGE_PROVIDERS` to a JSON list such as `[{"type":"neon"},{"type":"supabase"}]` to run several backends at once: reads try them in turn, so one dead or full backend does not break playback. `AURALITH_STORAGE_MODE` chooses what writes do: `mirror` (default) copies every song to every backend, `failover` keeps it on the first backend that accepts, and `balance` splits the library between the backends holding the fewest songs so two quotas share storage and playback bandwidth instead of both holding every file.
+- Set `AURALITH_DB_STANDBY_URL` to a second PostgreSQL to mirror the whole database into a standby: rows are inserted, updated and deleted to match, on a timer and from `POST /api/maintenance/db/sync`. Failover is changing `AURALITH_DB_URL` to the standby and restarting. Audio is not copied there; that is the storage layer.
 - Supabase PostgreSQL uses a regular PostgreSQL `AURALITH_DB_URL`; an optional adapter can later enable Supabase-specific features without changing the API modules.
 
 ### MVP scope
@@ -760,9 +761,30 @@ AURALITH_STORAGE_PROVIDERS='[
 - Los borrados se aplican en todos.
 - `AURALITH_STORAGE_MIRROR=false` escribe solo en el primero que acepte y usa el resto como respaldo de lectura.
 
-Cada entrada solo necesita `type`; los campos que omitas se leen de las variables propias del proveedor (`AURALITH_GDRIVE_*`, `SUPABASE_*`, `NEON_*`). Coste: cada archivo ocupa espacio en todos los backends y subir tarda más.
+Cada entrada solo necesita `type`; los campos que omitas se leen de las variables propias del proveedor (`AURALITH_GDRIVE_*`, `SUPABASE_*`, `NEON_*`).
 
-Esto cubre el almacenamiento, no la base de datos: si tu PostgreSQL gratuito cae, las canciones seguirán en Drive pero la biblioteca (títulos, playlists, usuarios) no está replicada. Para SQLite con almacenamiento local existe la copia ZIP.
+`AURALITH_STORAGE_MODE` decide qué hacen las subidas cuando hay varios backends:
+
+- `mirror` (por defecto): cada canción se copia en todos. Es lo más seguro frente a una caída, pero gasta cuota en cada proveedor.
+- `failover`: se queda en el primero que acepte la escritura; los demás solo sirven lecturas de respaldo.
+- `balance`: cada canción va **a uno solo**, el backend que menos canciones tiene. Así Neon y Supabase se reparten espacio y ancho de banda de reproducción en vez de duplicar todo. Si el elegido está lleno o caído, la subida pasa al siguiente.
+
+Las lecturas siempre prueban el backend que sirvió el archivo la última vez y después los demás, así que da igual dónde esté cada canción: se reproduce igual y un proveedor con la cuota agotada se salta solo.
+
+Con `balance`, el propietario puede repartir la biblioteca existente:
+
+- `GET /api/maintenance/storage/usage` dice cuántas canciones y en qué backend están.
+- `POST /api/maintenance/storage/move?count=20` mueve canciones del backend más cargado al más vacío: copia, comprueba el tamaño y borra la copia anterior. Las canciones subidas antes del reparto también se pueden mover.
+
+### Base de datos de respaldo
+
+`AURALITH_DB_STANDBY_URL` apunta a un segundo PostgreSQL que recibe **todo** el contenido de la base principal (usuarios, sesiones, invitaciones, catálogo, playlists, favoritos, estadísticas). El mirror inserta, actualiza y borra filas para que coincida, cada `AURALITH_DB_MIRROR_INTERVAL_SECONDS` (900 por defecto, 0 para sincronizar solo a mano) y cuando el propietario llama a `POST /api/maintenance/db/sync`.
+
+1. Crea el esquema en el respaldo una vez: `AURALITH_DB_URL="<url del respaldo>" alembic upgrade head`.
+2. Define `AURALITH_DB_STANDBY_URL` en Render con ese mismo respaldo.
+3. Si se agota la cuota de la base principal, cambia `AURALITH_DB_URL` a la del respaldo y reinicia el servicio. El audio no se copia aquí: vive en el almacenamiento, que ya cae al otro backend.
+
+Entre dos sincronizaciones se pueden perder los cambios más recientes (por ejemplo, un inicio de sesión de los últimos minutos); llama a la sincronización manual justo antes de cambiar de base si quieres ajustarlo al segundo.
 
 La aplicación deberá poder cambiar de proveedor sin modificar los módulos de biblioteca o reproducción.
 

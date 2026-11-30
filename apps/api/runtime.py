@@ -7,6 +7,7 @@ from pathlib import Path
 
 from apps.api.core.security import build_allowed_origins
 from apps.api.infrastructure.database import SQLAlchemyDatabaseProvider
+from apps.api.infrastructure.database.mirror import DatabaseMirror
 from apps.api.infrastructure.storage.factory import build_storage_provider
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,20 @@ database = SQLAlchemyDatabaseProvider(DATABASE_URL)
 engine = database.engine
 SessionLocal = database.sessions
 storage = build_storage_provider(STORAGE_DIR)
+
+# Optional standby database. The primary still receives every write; the mirror
+# copies rows to the standby so a quota exhausted database can be swapped by
+# changing AURALITH_DB_URL and restarting. Set it to 0 to sync only by hand.
+DATABASE_STANDBY_URL = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
+DB_MIRROR_INTERVAL_SECONDS = int(os.getenv("AURALITH_DB_MIRROR_INTERVAL_SECONDS", "900"))
+db_mirror = None
+if DATABASE_STANDBY_URL:
+    try:
+        db_mirror = DatabaseMirror(
+            database, DATABASE_STANDBY_URL, DB_MIRROR_INTERVAL_SECONDS
+        )
+    except RuntimeError as error:
+        logger.error("Standby database disabled: %s", error)
 
 ALLOWED_ORIGINS = build_allowed_origins(os.getenv("AURALITH_CORS_ORIGINS", ""))
 ALLOW_VERCEL_ORIGINS = os.getenv("AURALITH_ALLOW_VERCEL_ORIGINS", "false").lower() == "true"
