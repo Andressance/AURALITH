@@ -96,8 +96,9 @@ Alternatively, use `AURALITH_STORAGE_PROVIDER=supabase` with Supabase Storage va
 #### Supabase + Render
 
 1. Create a PostgreSQL database in Supabase and configure `AURALITH_DB_URL` with the PostgreSQL connection string.
-   - On Render, prefer the Supabase IPv4-compatible **Transaction pooler** string.
-   - Use port `6543`; avoid the direct connection on port `5432` if Render reports IPv6 network errors.
+   - On Render, prefer the Supabase IPv4-compatible **Session pooler** string on port `5432` (the transaction pooler on `6543` is also IPv4, but session mode keeps the statements the migrations need).
+   - Copy the host from the **Connect** dialog: `aws-<n>` is a cluster index, not part of the region, and `aws-0` is not a safe default (it answers `tenant/user ... not found`). If the project is not on the configured index, the API probes the other indexes at startup.
+   - Avoid the direct connection on port `5432` (`db.<ref>.supabase.co`): it is IPv6-only on the free plan and Render has no IPv6.
    - The SQLAlchemy URL should use `postgresql+psycopg://` and include `sslmode=require` when supported.
 2. Apply `supabase/migrations/202611230001_initial.sql`.
 3. Create a private Supabase Storage bucket named `music`.
@@ -791,7 +792,7 @@ Con `balance`, el propietario puede repartir la biblioteca existente:
 
 Fuera de Docker, crea el esquema una vez con `AURALITH_DB_URL="<url del respaldo>" alembic upgrade head`.
 
-Supabase no acepta `db.<ref>.supabase.co` desde Render (es solo IPv6 y el backend lo rechaza): usa el pooler, `postgresql://postgres.<ref>:<contraseña>@aws-0-<región>.pooler.supabase.com:5432/postgres`.
+Supabase no acepta `db.<ref>.supabase.co` desde Render (es solo IPv6 y el backend lo rechaza): usa el pooler compartido, `postgresql://postgres.<ref>:<contraseña>@aws-<n>-<región>.pooler.supabase.com:5432/postgres`. Copia el host tal cual del diálogo **Connect** del panel: el número de `aws-<n>` es un índice de clúster, no parte de la región, y `aws-0` no sirve por defecto (responde `FATAL: (ENOTFOUND) tenant/user ... not found`). Si el proyecto no está en el índice configurado, el backend prueba los demás índices al arrancar, así que un `aws-0` equivocado ya no tumba el deploy.
 
 Entre dos sincronizaciones se pueden perder los cambios más recientes (por ejemplo, un inicio de sesión de los últimos minutos); llama a la sincronización manual justo antes de cambiar de base si quieres ajustarlo al segundo.
 
