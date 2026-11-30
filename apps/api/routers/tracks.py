@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from mutagen import File as MutagenFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -33,7 +33,7 @@ from apps.api.models import (
     Track,
     User,
 )
-from apps.api.runtime import storage
+from apps.api.runtime import MEDIA_URL_TTL_SECONDS, STORAGE_REDIRECTS, storage
 from apps.api.serializers import track_to_dict
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,8 @@ async def upload_track(
     stored_name = f"{digest}{suffix}"
     try:
         stored_key = storage.upload(stored_name, content, ALLOWED_SUFFIXES[suffix])
+        locate = getattr(storage, "locate", None)
+        storage_provider = locate(stored_key) if callable(locate) else None
     except Exception as error:
         code = getattr(error, "response", {}).get("Error", {}).get("Code")
         if code in {"401", "403", "InvalidAccessKeyId", "SignatureDoesNotMatch"}:
@@ -153,6 +155,7 @@ async def upload_track(
         sha256=digest,
         file_name=clean_metadata(Path(file.filename or "").name, stored_name) or stored_name,
         stored_path=stored_key,
+        storage_provider=storage_provider,
         mime_type=ALLOWED_SUFFIXES[suffix],
         cover_path=cover_path,
     )
@@ -231,6 +234,25 @@ def stream_track(
         raise HTTPException(status_code=404, detail="Track not found")
     stored_path = track.stored_path
     mime_type = track.mime_type
+    # Ask the backend the file was stored on first: without the hint a song kept
+    # on the second quota costs a failed request on the first one every time.
+    hint = getattr(storage, "prefer", None)
+    if callable(hint):
+        hint(stored_path, track.storage_provider)
+    # A backend that can sign a URL serves the audio straight to the browser, so
+    # this server only answers the redirect instead of carrying every byte.
+    if STORAGE_REDIRECTS:
+        sign = getattr(storage, "signed_url", None)
+        if callable(sign):
+            direct = sign(stored_path, MEDIA_URL_TTL_SECONDS)
+            if direct:
+                db.close()
+                return RedirectResponse(
+                    direct,
+                    status_code=302,
+                    # Never cache the redirect: it carries a URL that expires.
+                    headers={"Cache-Control": "no-store"},
+                )
     # Return the pooled connection before streaming: the response body can last
     # for minutes and must not keep a database connection checked out.
     db.close()

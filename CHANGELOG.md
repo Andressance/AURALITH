@@ -29,6 +29,31 @@ All notable changes to Auralith are documented here. The format follows
 - The listening history can be exported as CSV and trimmed from the profile page: older
   than 90 days, older than a year, or everything. `GET /api/stats/plays/export` and
   `DELETE /api/stats/plays` back those buttons.
+- Library storage can be split between quotas: `AURALITH_STORAGE_MODE=balance` sends each
+  new song to the backend holding the fewest songs instead of copying it to all of them,
+  so storage and playback bandwidth are shared between Neon and Supabase. A full backend
+  is skipped and the next one takes the upload. Reads still fall back to every backend.
+- `GET /api/maintenance/storage/usage` reports how the library is split and
+  `POST /api/maintenance/storage/move?count=20` moves songs from the busiest backend to
+  the emptiest one, verifying each copy before deleting the old one.
+- Optional standby database with `AURALITH_DB_STANDBY_URL`: every table is copied to a
+  second PostgreSQL (rows inserted, updated and removed to match), on a timer and on
+  `POST /api/maintenance/db/sync`. The container applies the migrations to the standby at
+  startup too, and an unreachable standby only logs a warning. Failover is pointing
+  `AURALITH_DB_URL` at the standby and restarting, so an exhausted database quota no
+  longer takes accounts and sessions down with it.
+- The owner picks between **copies** (every song on every backend) and a **split**
+  library from Profile → Storage, with no Render redeploy: the choice is stored in
+  `instance_settings`, applied to the running API at once and restored on startup.
+  `GET`/`POST /api/maintenance/storage/settings` back the buttons, and
+  `AURALITH_STORAGE_MODE` is only the initial default.
+- `tracks.storage_provider` records which quota holds each file.
+- Playback leaves the server: `GET /api/tracks/{id}/stream` answers `302` to a signed
+  storage URL when the backend can sign one (Neon's S3 endpoint, Supabase Storage), so the
+  browser downloads the audio straight from the backend and the API spends no bandwidth on
+  it. The HMAC media signature is still required, a backend that cannot sign or confirm the
+  file falls back to streaming through the API, and `AURALITH_STORAGE_REDIRECTS=false`
+  disables the redirect.
 
 ### Fixed
 
@@ -39,6 +64,9 @@ All notable changes to Auralith are documented here. The format follows
 
 - Listening statistics start with the first playback after this release; past plays are
   not reconstructed.
+- Browser tests only run against a local instance: a non-loopback target is skipped
+  unless `AURALITH_E2E_ALLOW_REMOTE=1`, and the Render host is always refused, so a test
+  run cannot spend the deployment's monthly bandwidth.
 
 ## [1.3.0] — 2026-11-25
 

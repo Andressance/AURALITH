@@ -12,14 +12,22 @@ services:
         value: owner
       - key: AURALITH_DB_URL
         sync: false
+      # Standby database for failover (full schema, every row mirrored).
+      - key: AURALITH_DB_STANDBY_URL
+        sync: false
+      - key: AURALITH_DB_MIRROR_INTERVAL_SECONDS
+        value: "900"
       - key: AURALITH_OWNER_PASSWORD
         sync: false
       - key: AURALITH_COOKIE_SECURE
         value: "true"
       - key: AURALITH_RESET_OWNER_PASSWORD
         value: "false"
-      - key: AURALITH_STORAGE_PROVIDER
-        value: neon
+      - key: AURALITH_STORAGE_PROVIDERS
+        value: '[{"type":"neon"},{"type":"supabase"}]'
+      # Songs are split between the two quotas instead of copied to both.
+      - key: AURALITH_STORAGE_MODE
+        value: balance
       - key: AWS_ENDPOINT_URL_S3
         sync: false
       - key: AWS_BUCKET_NAME

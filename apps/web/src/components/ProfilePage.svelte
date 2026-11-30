@@ -14,10 +14,14 @@
   export let onUploadAvatar;
   export let historyStatus;
   export let historyBusy;
+  export let storageSettings = null;
+  export let storageBusy = false;
+  export let storageStatus = "";
   export let onDownloadBackup;
   export let onRestoreBackup;
   export let onExportHistory;
   export let onDeleteHistory;
+  export let onChangeStorageMode = () => {};
   export let onLogout;
   export let onCreateInvitation;
   export let onCopyInvitation;
@@ -110,6 +114,41 @@
       {/if}
     </div>
   </section>
+  {#if profile?.role === "owner" && storageSettings}
+    <section class="profile-account-actions">
+      <div>
+        <span>Almacenamiento</span>
+        <p>Elige cómo se guardan las canciones entre los proveedores conectados.</p>
+      </div>
+      <div class="storage-choices">
+        {#if storageSettings.single}
+          <p class="history-status">Con un solo proveedor no hay nada que repartir. Añade otro (por ejemplo Neon y Supabase) para poder elegir.</p>
+        {:else}
+          <button
+            type="button"
+            class:active={storageSettings.mode === "mirror"}
+            onclick={() => onChangeStorageMode("mirror")}
+            disabled={storageBusy}
+          >
+            <strong>Copias en todos</strong>
+            <span>Cada canción se guarda en todos los proveedores. Gasta más cuota, pero perder uno no borra nada.</span>
+          </button>
+          <button
+            type="button"
+            class:active={storageSettings.mode === "balance"}
+            onclick={() => onChangeStorageMode("balance")}
+            disabled={storageBusy}
+          >
+            <strong>Repartido entre ambos</strong>
+            <span>Cada canción se guarda en un solo proveedor, el que menos tiene. Así se comparten las cuotas y el ancho de banda.</span>
+          </button>
+          {#if storageStatus}
+            <p class="history-status" role="status">{storageStatus}</p>
+          {/if}
+        {/if}
+      </div>
+    </section>
+  {/if}
   {#if profile?.role === "owner"}
     <OwnerPanel
       bind:invitationName

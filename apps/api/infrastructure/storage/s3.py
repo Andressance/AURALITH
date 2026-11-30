@@ -1,9 +1,15 @@
+import logging
 import os
 
 import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 import time
+
+logger = logging.getLogger(__name__)
+
+# SigV4 rejects longer expiries, so a longer media TTL is clamped to this.
+MAX_SIGNED_SECONDS = 7 * 24 * 60 * 60
 
 
 class S3StorageProvider:
@@ -48,20 +54,30 @@ class S3StorageProvider:
             raise RuntimeError(
                 "NEON_ACCESS_KEY_ID and NEON_SECRET_ACCESS_KEY are required"
             )
-        self.client = boto3.client(
-            "s3",
-            endpoint_url=self.endpoint,
-            aws_access_key_id=self.access_key,
-            aws_secret_access_key=self.secret_key,
-            aws_session_token=self.session_token or None,
-            region_name=os.getenv(
+        options = {
+            "endpoint_url": self.endpoint,
+            "aws_access_key_id": self.access_key,
+            "aws_secret_access_key": self.secret_key,
+            "aws_session_token": self.session_token or None,
+            "region_name": os.getenv(
                 "AWS_REGION",
                 os.getenv(
                     "AWS_DEFAULT_REGION",
                     os.getenv("NEON_STORAGE_REGION", region),
                 ),
             ),
-            config=Config(s3={"addressing_style": "path"}),
+        }
+        self.client = boto3.client(
+            "s3", config=Config(s3={"addressing_style": "path"}), **options
+        )
+        # Presigning gets its own client pinned to SigV4: the default in us-east-1
+        # is still the legacy S3 signature, which storage gateways reject on signed
+        # URLs. The data plane keeps the signature it already worked with, so a
+        # gateway that dislikes SigV4 only affects playback, not uploads.
+        self.presign_client = boto3.client(
+            "s3",
+            config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"),
+            **options,
         )
 
     def upload(self, key: str, content: bytes, content_type: str) -> str:
@@ -105,3 +121,19 @@ class S3StorageProvider:
     def size(self, key: str) -> int:
         response = self.client.head_object(Bucket=self.bucket, Key=key)
         return int(response["ContentLength"])
+
+    def signed_url(self, key: str, expires_in: int = 3600) -> str | None:
+        """URL the browser can use to download the object straight from S3.
+
+        Signing happens locally, without a request, and the result accepts byte
+        ranges like any other S3 GET, so seeking keeps working.
+        """
+        try:
+            return self.presign_client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self.bucket, "Key": key},
+                ExpiresIn=max(60, min(int(expires_in), MAX_SIGNED_SECONDS)),
+            )
+        except Exception:  # noqa: BLE001 - playback falls back to the API proxy
+            logger.warning("Could not sign %s for direct download", key, exc_info=True)
+            return None

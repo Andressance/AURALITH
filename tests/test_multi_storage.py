@@ -91,11 +91,11 @@ def test_missing_everywhere_raises_file_not_found(tmp_path):
         storage.size("tracks/nope.mp3")
 
 
-def test_without_mirroring_writes_only_to_the_first_healthy_backend(tmp_path):
+def test_failover_writes_only_to_the_first_healthy_backend(tmp_path):
     full = FlakyProvider(tmp_path / "a", fail_writes=True)
     healthy = FlakyProvider(tmp_path / "b")
     unused = FlakyProvider(tmp_path / "c")
-    storage = MultiStorageProvider([full, healthy, unused], mirror=False)
+    storage = MultiStorageProvider([full, healthy, unused], mode="failover")
 
     storage.upload("tracks/three.mp3", b"audio", "audio/mpeg")
 
@@ -149,6 +149,23 @@ def test_factory_builds_replicated_providers_from_json(tmp_path, monkeypatch):
     storage.upload("tracks/six.mp3", b"audio", "audio/mpeg")
     assert (first / "tracks" / "six.mp3").read_bytes() == b"audio"
     assert (second / "tracks" / "six.mp3").read_bytes() == b"audio"
+
+
+def test_factory_reads_the_old_mirror_flag_as_failover(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "AURALITH_STORAGE_PROVIDERS",
+        json.dumps(
+            [
+                {"type": "local", "root": str(tmp_path / "a")},
+                {"type": "local", "root": str(tmp_path / "b")},
+            ]
+        ),
+    )
+    monkeypatch.setenv("AURALITH_STORAGE_MIRROR", "false")
+
+    storage = build_storage_provider(tmp_path / "default")
+
+    assert storage.mode == "failover"
 
 
 def test_factory_keeps_single_provider_configuration(tmp_path, monkeypatch):

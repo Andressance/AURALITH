@@ -10,7 +10,12 @@ import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import OperationalError, TimeoutError as DatabaseTimeoutError
+from sqlalchemy import func, select
+from sqlalchemy.exc import (
+    OperationalError,
+    SQLAlchemyError,
+    TimeoutError as DatabaseTimeoutError,
+)
 
 from apps.api.accounts import bootstrap_owner
 from apps.api.core.security import (
@@ -30,7 +35,15 @@ from apps.api.routers import (
     tracks,
     users,
 )
-from apps.api.runtime import ALLOWED_ORIGINS, ALLOW_VERCEL_ORIGINS, SessionLocal
+from apps.api.instance_settings import STORAGE_MODE_KEY, get_setting
+from apps.api.models import Track
+from apps.api.runtime import (
+    ALLOWED_ORIGINS,
+    ALLOW_VERCEL_ORIGINS,
+    SessionLocal,
+    db_mirror,
+    storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +55,50 @@ except OperationalError as error:
         "The database schema is missing or out of date. "
         "Run 'alembic upgrade head' before starting the API."
     ) from error
+
+
+def seed_storage_usage() -> None:
+    """Resume balanced storage from what is already stored, not from zero."""
+    seed = getattr(storage, "seed", None)
+    if not callable(seed):
+        return
+    try:
+        with SessionLocal() as db:
+            rows = db.execute(
+                select(Track.storage_provider, func.count(Track.id))
+                .where(Track.storage_provider.isnot(None))
+                .group_by(Track.storage_provider)
+            ).all()
+    except SQLAlchemyError:
+        # Older schema without the column: the next uploads create it with alembic.
+        logger.warning("Could not read storage usage from the database yet")
+        return
+    seed({label: count for label, count in rows})
+
+
+def apply_stored_storage_mode() -> None:
+    """Keep the mode the owner chose, even after a restart or a redeploy."""
+    set_mode = getattr(storage, "set_mode", None)
+    if not callable(set_mode):
+        return
+    try:
+        with SessionLocal() as db:
+            stored = get_setting(db, STORAGE_MODE_KEY)
+    except SQLAlchemyError:
+        # A preference must never stop the API from starting.
+        return
+    if not stored:
+        return
+    try:
+        set_mode(stored)
+    except RuntimeError as error:
+        logger.warning("Ignoring stored storage mode: %s", error)
+
+
+seed_storage_usage()
+apply_stored_storage_mode()
+if db_mirror is not None:
+    db_mirror.start()
 
 app = FastAPI(
     title="Auralith",

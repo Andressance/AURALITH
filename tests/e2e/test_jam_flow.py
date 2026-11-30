@@ -5,19 +5,20 @@ Needs a running API and web app, plus Playwright with a Chromium channel:
     AURALITH_E2E_URL=http://localhost:5173 AURALITH_E2E_PASSWORD=... python -m pytest tests/e2e
 
 Skipped unless both variables are set, so the default test run never needs a browser.
+The target must be a local instance: remote hosts are refused to keep the Render
+deployment's bandwidth for real use (see e2e_support.py).
 The account needs at least two tracks in its library.
 """
 
-import os
-
 import pytest
 
-E2E_URL = os.getenv("AURALITH_E2E_URL", "").rstrip("/")
-E2E_PASSWORD = os.getenv("AURALITH_E2E_PASSWORD", "")
+from e2e_support import e2e_password, e2e_skip_reason, e2e_url
 
-pytestmark = pytest.mark.skipif(
-    not (E2E_URL and E2E_PASSWORD), reason="set AURALITH_E2E_URL and AURALITH_E2E_PASSWORD"
-)
+E2E_URL = e2e_url()
+E2E_PASSWORD = e2e_password()
+
+skip_reason = e2e_skip_reason()
+pytestmark = pytest.mark.skipif(skip_reason is not None, reason=skip_reason or "")
 
 
 def _login(context):

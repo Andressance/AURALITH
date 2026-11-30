@@ -603,6 +603,24 @@ button { cursor: pointer; }
 .history-delete { display: flex; flex-wrap: wrap; gap: 8px; }
 .history-delete button.danger { border-color: var(--danger-bg); color: var(--danger-soft); }
 .history-status { margin: 0; color: var(--ink-soft); font-size: 13px; }
+.storage-choices { display: grid; gap: 8px; }
+.storage-choices > button {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+.storage-choices > button:hover:not(:disabled) { border-color: #6f55a8; background: var(--surface-3); }
+.storage-choices > button:disabled { opacity: .55; cursor: not-allowed; }
+.storage-choices > button.active { border-color: var(--brand-500); background: rgba(139,92,246,.12); }
+.storage-choices > button strong { font-size: 13px; }
+.storage-choices > button span { color: var(--ink-muted); font-size: 12px; line-height: 1.45; }
 .page-heading { display: flex; align-items: end; justify-content: space-between; min-height: 150px; }
 .page-heading span { color: var(--ink-soft); text-transform: uppercase; letter-spacing: 1px; font-size: 12px; }
 .playlist-create-page { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin: 8px 0 22px; }

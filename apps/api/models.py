@@ -64,6 +64,10 @@ class Track(Base):
     sha256 = Column(String, unique=False, nullable=False, index=True)
     file_name = Column(String, nullable=False)
     stored_path = Column(String, nullable=False)
+    # Which storage backend holds this file when the library is split across
+    # several quotas. NULL on rows stored before the split (readable anyway,
+    # because reads fall back to every backend).
+    storage_provider = Column(String(40), nullable=True)
     mime_type = Column(String, nullable=False)
     cover_path = Column(String)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
@@ -173,6 +177,19 @@ class HiddenTrack(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     track_id = Column(Integer, ForeignKey("tracks.id"), nullable=False, index=True)
+
+
+class InstanceSetting(Base):
+    """Small instance-wide preference, such as how media is stored."""
+
+    __tablename__ = "instance_settings"
+    key = Column(String(64), primary_key=True)
+    value = Column(String(255), nullable=False)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
 
 class Invitation(Base):

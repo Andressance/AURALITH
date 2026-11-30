@@ -201,6 +201,113 @@ def test_csv_matching_flags_version_differences_for_review():
     assert result["status"] == "REVIEW_REQUIRED"
 
 
+def test_s3_signed_url_uses_the_presigner(monkeypatch):
+    provider = S3StorageProvider(
+        endpoint="https://storage.example.com",
+        access_key="key",
+        secret_key="secret",
+        bucket="music",
+    )
+    calls = []
+
+    def presign(operation, Params, ExpiresIn):
+        calls.append((operation, Params, ExpiresIn))
+        return "https://storage.example.com/music/song.mp3?sig=abc"
+
+    monkeypatch.setattr(provider.presign_client, "generate_presigned_url", presign)
+
+    url = provider.signed_url("song.mp3", 900)
+
+    assert url == "https://storage.example.com/music/song.mp3?sig=abc"
+    assert calls == [("get_object", {"Bucket": "music", "Key": "song.mp3"}, 900)]
+
+
+def test_s3_signed_url_is_a_real_presigned_get():
+    provider = S3StorageProvider(
+        endpoint="https://storage.example.com",
+        access_key="key",
+        secret_key="secret",
+        bucket="music",
+    )
+
+    # boto3 signs locally, so this runs without a network round trip.
+    url = provider.signed_url("tracks/song.mp3", 900)
+
+    assert url.startswith("https://storage.example.com/")
+    assert "song.mp3" in url
+    assert "X-Amz-Signature=" in url
+    assert "X-Amz-Expires=900" in url
+
+
+def test_s3_signed_url_clamps_the_expiry_and_reports_failure(monkeypatch):
+    provider = S3StorageProvider(
+        endpoint="https://storage.example.com",
+        access_key="key",
+        secret_key="secret",
+        bucket="music",
+    )
+    seen = {}
+
+    def presign(operation, Params, ExpiresIn):
+        seen["expires"] = ExpiresIn
+        return "https://storage.example.com/music/song.mp3?sig=abc"
+
+    monkeypatch.setattr(provider.presign_client, "generate_presigned_url", presign)
+    provider.signed_url("song.mp3", 30 * 24 * 60 * 60)
+    assert seen["expires"] == 7 * 24 * 60 * 60
+
+    def broken(operation, Params, ExpiresIn):
+        raise RuntimeError("no credentials")
+
+    monkeypatch.setattr(provider.presign_client, "generate_presigned_url", broken)
+    assert provider.signed_url("song.mp3", 900) is None
+
+
+def test_supabase_signed_url_builds_the_absolute_link(monkeypatch):
+    provider = SupabaseStorageProvider(
+        url="https://project.supabase.co", service_key="service-key", bucket="music"
+    )
+    seen = {}
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"signedURL": "/object/sign/music/song.mp3?token=abc"}'
+
+    def fake_open(request, timeout=30):
+        seen["url"] = request.full_url
+        seen["method"] = request.get_method()
+        seen["body"] = request.data
+        return Reply()
+
+    monkeypatch.setattr(provider, "_open", fake_open)
+
+    url = provider.signed_url("song.mp3", 900)
+
+    assert url == "https://project.supabase.co/storage/v1/object/sign/music/song.mp3?token=abc"
+    assert seen["method"] == "POST"
+    assert seen["url"].endswith("/storage/v1/object/sign/music/song.mp3")
+    assert seen["body"] == b'{"expiresIn": 900}'
+
+
+def test_supabase_signed_url_is_none_when_signing_fails(monkeypatch):
+    provider = SupabaseStorageProvider(
+        url="https://project.supabase.co", service_key="service-key", bucket="music"
+    )
+
+    def broken(request, timeout=30):
+        raise OSError("quota exceeded")
+
+    monkeypatch.setattr(provider, "_open", broken)
+
+    assert provider.signed_url("song.mp3", 900) is None
+
+
 def test_storage_providers_implement_protocol(tmp_path: Path):
     local = LocalStorageProvider(tmp_path)
     assert isinstance(local, StorageProvider)

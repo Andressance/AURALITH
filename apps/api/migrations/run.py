@@ -8,6 +8,7 @@ code from its own location, so the only thing it depends on is this package's
 path inside the image.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -33,14 +34,43 @@ def _import_roots(start: Path, depth: int = 4) -> list[Path]:
     return roots
 
 
+def _upgrade() -> None:
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS_DIR))
+    command.upgrade(config, "head")
+
+
+def migrate_standby() -> None:
+    """Keep the standby schema at head so a failover needs no manual step.
+
+    A standby that is unreachable or paused must never stop the API from starting,
+    so failures are reported and ignored; the rows are copied later by the mirror.
+    """
+    standby = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
+    primary = os.getenv("AURALITH_DB_URL", "").strip()
+    if not standby or standby == primary:
+        return
+    previous = os.environ.get("AURALITH_DB_URL")
+    os.environ["AURALITH_DB_URL"] = standby
+    try:
+        print("Applying migrations to the standby database", flush=True)
+        _upgrade()
+    except Exception as error:  # noqa: BLE001 - never block startup on the standby
+        print(f"WARNING: standby database migrations failed: {error}", flush=True)
+    finally:
+        if previous is None:
+            os.environ.pop("AURALITH_DB_URL", None)
+        else:
+            os.environ["AURALITH_DB_URL"] = previous
+
+
 def main() -> int:
     for root in _import_roots(MIGRATIONS_DIR):
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
-    config = Config()
-    config.set_main_option("script_location", str(MIGRATIONS_DIR))
     print(f"Applying database migrations from {MIGRATIONS_DIR}", flush=True)
-    command.upgrade(config, "head")
+    _upgrade()
+    migrate_standby()
     return 0
 
 

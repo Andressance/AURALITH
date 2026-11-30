@@ -27,7 +27,8 @@ Antes de abrir una Issue o Pull Request, ten en cuenta las directrices del proye
    npm --prefix apps/web run build
    ```
 4. Si añades nuevas rutas o funcionalidades críticas, añade tests unitarios o de integración en `tests/`.
-5. Envía tu Pull Request con una descripción clara de los cambios y el motivo.
+5. Los tests de navegador (`tests/e2e`) se ejecutan solo contra una instancia local. No los apuntes al despliegue de Render: cada canción reproducida consume su ancho de banda mensual. El propio test se salta si el host no es local; una ejecución remota puntual necesita `AURALITH_E2E_ALLOW_REMOTE=1`, y el host de Render se rechaza siempre.
+6. Envía tu Pull Request con una descripción clara de los cambios y el motivo.
 
 ### 3. Reporte de vulnerabilidades
 Si detectas una vulnerabilidad de seguridad, no abras una Issue pública. Por favor, revisa las instrucciones en [SECURITY.md](SECURITY.md) para reportarlo de forma privada y responsable.
@@ -57,7 +58,8 @@ Before opening an Issue or Pull Request, please keep these core guidelines in mi
    npm --prefix apps/web run build
    ```
 4. If you introduce new endpoints or core behavior, include corresponding tests under `tests/`.
-5. Submit your Pull Request detailing the changes, context, and motivation.
+5. Browser tests (`tests/e2e`) run against a local instance only. Never point them at the Render deployment: every streamed track spends its monthly bandwidth. The suite skips itself when the host is not loopback; a deliberate one-off remote run needs `AURALITH_E2E_ALLOW_REMOTE=1`, and the Render host is always refused.
+6. Submit your Pull Request detailing the changes, context, and motivation.
 
 ### 3. Reporting Security Issues
 If you discover a security vulnerability, please do not open a public issue. Follow the instructions in [SECURITY.md](SECURITY.md) to report it privately.
