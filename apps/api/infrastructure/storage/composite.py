@@ -79,6 +79,10 @@ class MultiStorageProvider:
                 key=lambda index: (self._load.get(self.labels[index], 0), index),
             )
 
+    def index_for_label(self, label: str) -> int | None:
+        label = (label or "").strip().lower()
+        return self.labels.index(label) if label in self.labels else None
+
     def most_loaded_label(self) -> str:
         with self._lock:
             return max(self._load.items(), key=lambda item: (item[1], item[0]))[0]

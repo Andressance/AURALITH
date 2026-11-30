@@ -65,20 +65,37 @@ def move_storage(
     db: Annotated[Session, Depends(db_session)],
     user: Annotated[User, Depends(current_user)],
     count: Annotated[int, Query(ge=1, le=50)] = 10,
+    target: Annotated[str | None, Query()] = None,
 ):
     """Move songs from the busiest backend to the emptiest one.
 
     Use it when one quota is nearly exhausted: the files are copied to the other
     backend, verified and removed from the old one. Songs stored before the split
-    (no recorded backend) are candidates too.
+    (no recorded backend) are candidates too. ``target`` forces a backend by name.
     """
     require_owner(user)
     combined = _multi_storage()
-    target_index = combined.least_loaded_index()
+    forced = combined.index_for_label(target) if target else None
+    if target and forced is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown storage backend '{target}'; use one of: {', '.join(combined.labels)}",
+        )
+    target_index = forced if forced is not None else combined.least_loaded_index()
     target_label = combined.labels[target_index]
     counts = _database_usage(db)
     known = {label: value for label, value in counts.items() if label != "unknown"}
     busiest = max(known, key=known.get) if known else None
+    if forced is None and busiest == target_label:
+        # Every backend has the same number of songs; nothing to rebalance.
+        return {
+            "moved": [],
+            "failed": [],
+            "from": busiest,
+            "to": target_label,
+            "usage": counts,
+            "note": "Storage is already balanced; pass ?target=<backend> to force a move",
+        }
     statement = select(Track).where(Track.stored_path.isnot(None))
     if busiest:
         statement = statement.where(
