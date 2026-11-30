@@ -38,9 +38,10 @@ All notable changes to Auralith are documented here. The format follows
   the emptiest one, verifying each copy before deleting the old one.
 - Optional standby database with `AURALITH_DB_STANDBY_URL`: every table is copied to a
   second PostgreSQL (rows inserted, updated and removed to match), on a timer and on
-  `POST /api/maintenance/db/sync`. Failover is pointing `AURALITH_DB_URL` at the standby
-  and restarting, so an exhausted database quota no longer takes accounts and sessions
-  down with it.
+  `POST /api/maintenance/db/sync`. The container applies the migrations to the standby at
+  startup too, and an unreachable standby only logs a warning. Failover is pointing
+  `AURALITH_DB_URL` at the standby and restarting, so an exhausted database quota no
+  longer takes accounts and sessions down with it.
 - `tracks.storage_provider` records which quota holds each file.
 
 ### Fixed

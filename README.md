@@ -780,9 +780,10 @@ Con `balance`, el propietario puede repartir la biblioteca existente:
 
 `AURALITH_DB_STANDBY_URL` apunta a un segundo PostgreSQL que recibe **todo** el contenido de la base principal (usuarios, sesiones, invitaciones, catálogo, playlists, favoritos, estadísticas). El mirror inserta, actualiza y borra filas para que coincida, cada `AURALITH_DB_MIRROR_INTERVAL_SECONDS` (900 por defecto, 0 para sincronizar solo a mano) y cuando el propietario llama a `POST /api/maintenance/db/sync`.
 
-1. Crea el esquema en el respaldo una vez: `AURALITH_DB_URL="<url del respaldo>" alembic upgrade head`.
-2. Define `AURALITH_DB_STANDBY_URL` en Render con ese mismo respaldo.
-3. Si se agota la cuota de la base principal, cambia `AURALITH_DB_URL` a la del respaldo y reinicia el servicio. El audio no se copia aquí: vive en el almacenamiento, que ya cae al otro backend.
+1. Define `AURALITH_DB_STANDBY_URL` en Render con el PostgreSQL de respaldo. Al arrancar, el contenedor aplica las migraciones en la base principal y también en el respaldo; si el respaldo no está accesible, avisa en el log y la API arranca igual.
+2. Si se agota la cuota de la base principal, cambia `AURALITH_DB_URL` a la del respaldo y reinicia el servicio. El audio no se copia aquí: vive en el almacenamiento, que ya cae al otro backend.
+
+Fuera de Docker, crea el esquema una vez con `AURALITH_DB_URL="<url del respaldo>" alembic upgrade head`.
 
 Entre dos sincronizaciones se pueden perder los cambios más recientes (por ejemplo, un inicio de sesión de los últimos minutos); llama a la sincronización manual justo antes de cambiar de base si quieres ajustarlo al segundo.
 
