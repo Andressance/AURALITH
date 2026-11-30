@@ -42,6 +42,11 @@ All notable changes to Auralith are documented here. The format follows
   startup too, and an unreachable standby only logs a warning. Failover is pointing
   `AURALITH_DB_URL` at the standby and restarting, so an exhausted database quota no
   longer takes accounts and sessions down with it.
+- The owner picks between **copies** (every song on every backend) and a **split**
+  library from Profile → Storage, with no Render redeploy: the choice is stored in
+  `instance_settings`, applied to the running API at once and restored on startup.
+  `GET`/`POST /api/maintenance/storage/settings` back the buttons, and
+  `AURALITH_STORAGE_MODE` is only the initial default.
 - `tracks.storage_provider` records which quota holds each file.
 
 ### Fixed

@@ -165,6 +165,9 @@
   let listenedAt = 0;
   let historyBusy = false;
   let historyStatus = "";
+  let storageSettings = null;
+  let storageBusy = false;
+  let storageStatus = "";
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -292,7 +295,10 @@
     profileUsername = profile.username;
     authenticated = true;
     await Promise.all([loadTracks(), loadPlaylists(), loadFavorites()]);
-    if (profile.role === "owner") await loadOwnerUsers();
+    if (profile.role === "owner") {
+      await loadOwnerUsers();
+      await loadStorageSettings();
+    }
     if (activeView === "wrapped") await loadWrapped(wrappedYear);
     if (activeView === "stats") await loadStats(statsPeriod);
     resumeJam();
@@ -302,6 +308,36 @@
   async function loadOwnerUsers() {
     ownerUsers = await api("/api/owner/users");
     ownerInvitations = await api("/api/owner/invitations");
+  }
+
+  async function loadStorageSettings() {
+    try {
+      storageSettings = await api("/api/maintenance/storage/settings");
+    } catch {
+      // A deployment without the setting hides the section instead of failing the load.
+      storageSettings = null;
+    }
+  }
+
+  async function changeStorageMode(mode) {
+    if (storageBusy || !storageSettings || storageSettings.mode === mode) return;
+    storageBusy = true;
+    storageStatus = "";
+    try {
+      storageSettings = await api("/api/maintenance/storage/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode })
+      });
+      storageStatus =
+        mode === "mirror"
+          ? "Guardado: se guardará una copia en cada proveedor."
+          : "Guardado: las canciones nuevas se repartirán entre los proveedores.";
+    } catch (cause) {
+      storageStatus = cause.message;
+    } finally {
+      storageBusy = false;
+    }
   }
 
   async function loadTracks() {
@@ -1692,6 +1728,10 @@
           onUploadAvatar={uploadProfileAvatar}
           {historyStatus}
           {historyBusy}
+          {storageSettings}
+          {storageBusy}
+          {storageStatus}
+          onChangeStorageMode={changeStorageMode}
           onDownloadBackup={downloadBackup}
           onRestoreBackup={restoreBackup}
           onExportHistory={exportListeningHistory}

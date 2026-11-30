@@ -1185,6 +1185,21 @@ def test_stats_overview_breakdowns_and_dashboard_layout():
     assert anonymous.get("/api/stats/overview").status_code == 401
 
 
+def test_storage_mode_setting_needs_two_backends():
+    login()
+    settings = client.get("/api/maintenance/storage/settings")
+    assert settings.status_code == 200
+    assert settings.json()["single"] is True
+    assert settings.json()["mode"] == "single"
+    assert "balance" in settings.json()["modes"]
+
+    valid = client.post("/api/maintenance/storage/settings", json={"mode": "balance"})
+    assert valid.status_code == 400
+
+    invalid = client.post("/api/maintenance/storage/settings", json={"mode": "copies"})
+    assert invalid.status_code == 400
+
+
 def test_listening_history_export_and_retention():
     login()
     from apps.api.models import ListeningPlay, User

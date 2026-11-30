@@ -79,6 +79,18 @@ class MultiStorageProvider:
                 key=lambda index: (self._load.get(self.labels[index], 0), index),
             )
 
+    def set_mode(self, mode: str) -> str:
+        """Switch between copies and a split library without a restart."""
+        mode = (mode or "").strip().lower()
+        if mode not in MODES:
+            raise RuntimeError(
+                f"Unknown storage mode '{mode}'; use one of: {', '.join(sorted(MODES))}"
+            )
+        with self._lock:
+            self.mode = mode
+            self.mirror = mode == "mirror"
+        return mode
+
     def index_for_label(self, label: str) -> int | None:
         label = (label or "").strip().lower()
         return self.labels.index(label) if label in self.labels else None

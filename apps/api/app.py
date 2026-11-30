@@ -31,6 +31,7 @@ from apps.api.routers import (
     tracks,
     users,
 )
+from apps.api.instance_settings import STORAGE_MODE_KEY, get_setting
 from apps.api.models import Track
 from apps.api.runtime import (
     ALLOWED_ORIGINS,
@@ -71,7 +72,26 @@ def seed_storage_usage() -> None:
     seed({label: count for label, count in rows})
 
 
+def apply_stored_storage_mode() -> None:
+    """Keep the mode the owner chose, even after a restart or a redeploy."""
+    set_mode = getattr(storage, "set_mode", None)
+    if not callable(set_mode):
+        return
+    try:
+        with SessionLocal() as db:
+            stored = get_setting(db, STORAGE_MODE_KEY)
+    except OperationalError:
+        return
+    if not stored:
+        return
+    try:
+        set_mode(stored)
+    except RuntimeError as error:
+        logger.warning("Ignoring stored storage mode: %s", error)
+
+
 seed_storage_usage()
+apply_stored_storage_mode()
 if db_mirror is not None:
     db_mirror.start()
 

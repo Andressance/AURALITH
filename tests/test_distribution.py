@@ -118,6 +118,27 @@ def test_move_copies_to_the_target_and_removes_the_other_copies(tmp_path):
     assert storage.usage()["supabase"] == 0
 
 
+def test_set_mode_switches_between_copies_and_a_split(tmp_path):
+    first = CountingProvider(tmp_path / "a")
+    second = CountingProvider(tmp_path / "b")
+    storage = MultiStorageProvider(
+        [first, second], mode="mirror", labels=["neon", "supabase"]
+    )
+    storage.upload("tracks/copy.mp3", b"audio", "audio/mpeg")
+    assert first.uploaded == ["tracks/copy.mp3"]
+    assert second.uploaded == ["tracks/copy.mp3"]
+
+    storage.set_mode("balance")
+    first.uploaded.clear()
+    second.uploaded.clear()
+    storage.upload("tracks/split.mp3", b"audio", "audio/mpeg")
+
+    assert storage.mode == "balance"
+    assert len(first.uploaded) + len(second.uploaded) == 1
+    with pytest.raises(RuntimeError, match="Unknown storage mode"):
+        storage.set_mode("copies")
+
+
 def test_factory_reads_the_balance_mode(tmp_path, monkeypatch):
     monkeypatch.setenv(
         "AURALITH_STORAGE_PROVIDERS",

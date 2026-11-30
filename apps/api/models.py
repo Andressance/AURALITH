@@ -179,6 +179,19 @@ class HiddenTrack(Base):
     track_id = Column(Integer, ForeignKey("tracks.id"), nullable=False, index=True)
 
 
+class InstanceSetting(Base):
+    """Small instance-wide preference, such as how media is stored."""
+
+    __tablename__ = "instance_settings"
+    key = Column(String(64), primary_key=True)
+    value = Column(String(255), nullable=False)
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class Invitation(Base):
     __tablename__ = "invitations"
     id = Column(Integer, primary_key=True)

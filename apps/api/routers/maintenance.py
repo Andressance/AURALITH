@@ -16,8 +16,9 @@ from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
 
 from apps.api.deps import current_user, db_session, require_owner
+from apps.api.instance_settings import STORAGE_MODE_KEY, get_setting, set_setting
 from apps.api.models import Track, User
-from apps.api.infrastructure.storage.composite import MultiStorageProvider
+from apps.api.infrastructure.storage.composite import MODES, MultiStorageProvider
 from apps.api.infrastructure.storage.factory import local_storage_root
 from apps.api.runtime import BASE_DIR, database, db_mirror, engine, storage
 
@@ -33,6 +34,47 @@ def _multi_storage() -> MultiStorageProvider:
             detail="Splitting storage requires AURALITH_STORAGE_PROVIDERS with two or more backends",
         )
     return storage
+
+
+def _storage_settings(db: Session) -> dict:
+    single = not isinstance(storage, MultiStorageProvider)
+    return {
+        "single": single,
+        "mode": "single" if single else storage.mode,
+        "modes": sorted(MODES),
+        "providers": [] if single else storage.labels,
+        "stored": get_setting(db, STORAGE_MODE_KEY),
+    }
+
+
+@router.get("/api/maintenance/storage/settings")
+def storage_settings(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    require_owner(user)
+    return _storage_settings(db)
+
+
+@router.post("/api/maintenance/storage/settings")
+def update_storage_settings(
+    payload: dict,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Choose whether uploads are copies on every backend or split between them."""
+    require_owner(user)
+    mode = str(payload.get("mode") or "").strip().lower()
+    if mode not in MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown storage mode '{mode}'; use one of: {', '.join(sorted(MODES))}",
+        )
+    combined = _multi_storage()
+    combined.set_mode(mode)
+    set_setting(db, STORAGE_MODE_KEY, mode)
+    db.commit()
+    return _storage_settings(db)
 
 
 def _database_usage(db: Session) -> dict[str, int]:
