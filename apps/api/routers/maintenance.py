@@ -18,9 +18,18 @@ from starlette.background import BackgroundTask
 from apps.api.deps import current_user, db_session, require_owner
 from apps.api.instance_settings import STORAGE_MODE_KEY, set_setting
 from apps.api.models import Track, User
+from apps.api.infrastructure.database.failover import clear_failover
 from apps.api.infrastructure.storage.composite import MODES, MultiStorageProvider
 from apps.api.infrastructure.storage.factory import local_storage_root
-from apps.api.runtime import BASE_DIR, database, db_mirror, engine, storage
+from apps.api.runtime import (
+    BASE_DIR,
+    DATABASE_STANDBY_URL,
+    DATABASE_STATE,
+    database,
+    db_mirror,
+    engine,
+    storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +182,16 @@ def sync_standby_database(user: Annotated[User, Depends(current_user)]):
     """Copy the whole database to AURALITH_DB_STANDBY_URL now."""
     require_owner(user)
     if db_mirror is None:
+        if DATABASE_STATE["active"] == "standby":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "The API is running on the standby database, so it is the one that "
+                    "receives every write and there is nothing to mirror. Point "
+                    "AURALITH_DB_URL at it and AURALITH_DB_STANDBY_URL at the old database "
+                    "to copy the rows back."
+                ),
+            )
         raise HTTPException(
             status_code=400,
             detail="Set AURALITH_DB_STANDBY_URL to keep a standby database in sync",
@@ -182,6 +201,43 @@ def sync_standby_database(user: Annotated[User, Depends(current_user)]):
     except Exception as error:  # noqa: BLE001 - surface the real cause to the owner
         logger.exception("Standby database sync failed")
         raise HTTPException(status_code=502, detail=f"Standby sync failed: {error}") from error
+
+
+@router.get("/api/maintenance/db/failover")
+def database_failover(user: Annotated[User, Depends(current_user)]):
+    """Whether the API had to start on the standby database."""
+    require_owner(user)
+    return {
+        "active": DATABASE_STATE["active"],
+        "reason": DATABASE_STATE["reason"],
+        "standby_configured": bool(DATABASE_STANDBY_URL),
+        "mirror_running": db_mirror is not None,
+    }
+
+
+@router.delete("/api/maintenance/db/failover")
+def leave_database_failover(user: Annotated[User, Depends(current_user)]):
+    """Forget the recorded failover so the next start probes AURALITH_DB_URL again.
+
+    Clear it only after the rows written during the failover have been copied to
+    the old primary: the mirror prunes rows the primary does not have.
+    """
+    require_owner(user)
+    if DATABASE_STATE["active"] != "standby":
+        return {"ok": True, "restart_required": False, "note": "The primary database is active"}
+    try:
+        removed = clear_failover(database.url)
+    except Exception as error:  # noqa: BLE001 - surface the real cause to the owner
+        logger.exception("Could not clear the database failover record")
+        raise HTTPException(
+            status_code=502, detail=f"Could not clear the failover record: {error}"
+        ) from error
+    return {
+        "ok": True,
+        "restart_required": True,
+        "removed": removed,
+        "note": "Restart the API to probe AURALITH_DB_URL again",
+    }
 
 
 @router.get("/api/backup")

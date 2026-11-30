@@ -39,9 +39,15 @@ All notable changes to Auralith are documented here. The format follows
 - Optional standby database with `AURALITH_DB_STANDBY_URL`: every table is copied to a
   second PostgreSQL (rows inserted, updated and removed to match), on a timer and on
   `POST /api/maintenance/db/sync`. The container applies the migrations to the standby at
-  startup too, and an unreachable standby only logs a warning. Failover is pointing
-  `AURALITH_DB_URL` at the standby and restarting, so an exhausted database quota no
-  longer takes accounts and sessions down with it.
+  startup too, and an unreachable standby only logs a warning.
+- The API fails over to the standby by itself: when the primary does not answer at
+  startup (a database that exhausted its plan quota rejects every connection), the
+  migrations run on the standby and the API starts on it, so the deploy no longer fails
+  and accounts and sessions stay reachable. Probes are capped by
+  `AURALITH_DB_PROBE_TIMEOUT_SECONDS`, the failover is recorded in the standby so a
+  restart does not switch back to a stale primary, and
+  `GET`/`DELETE /api/maintenance/db/failover` report it and clear it once the new rows
+  have been copied back.
 - The owner picks between **copies** (every song on every backend) and a **split**
   library from Profile → Storage, with no Render redeploy: the choice is stored in
   `instance_settings`, applied to the running API at once and restored on startup.

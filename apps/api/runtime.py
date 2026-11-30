@@ -7,6 +7,7 @@ from pathlib import Path
 
 from apps.api.core.security import build_allowed_origins
 from apps.api.infrastructure.database import SQLAlchemyDatabaseProvider
+from apps.api.infrastructure.database.failover import mark_failover, resolve_database
 from apps.api.infrastructure.database.mirror import DatabaseMirror
 from apps.api.infrastructure.storage.factory import build_storage_provider
 
@@ -17,16 +18,41 @@ BASE_DIR.mkdir(parents=True, exist_ok=True)
 STORAGE_DIR = Path(os.getenv("AURALITH_STORAGE_DIR", BASE_DIR / "music")).resolve()
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = os.getenv("AURALITH_DB_URL", f"sqlite:///{BASE_DIR / 'auralith.db'}")
+# Optional standby database. The primary still receives every write; the mirror
+# copies rows to the standby and, when the primary does not answer at startup
+# (an exhausted quota rejects every connection), the API runs on the standby so
+# the deploy and the service stay up. Set the interval to 0 to sync only by hand.
+DATABASE_STANDBY_URL = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
+DB_MIRROR_INTERVAL_SECONDS = int(os.getenv("AURALITH_DB_MIRROR_INTERVAL_SECONDS", "900"))
+DATABASE_PROBE_TIMEOUT_SECONDS = float(os.getenv("AURALITH_DB_PROBE_TIMEOUT_SECONDS", "10"))
+DATABASE_STATE = {"active": "primary", "reason": ""}
+try:
+    _choice = resolve_database(
+        DATABASE_URL, DATABASE_STANDBY_URL, DATABASE_PROBE_TIMEOUT_SECONDS
+    )
+except RuntimeError as error:
+    # Keeping the configured primary up lets /api/health report the outage
+    # instead of the container dying for a database that may come back.
+    logger.error("Database selection failed, using AURALITH_DB_URL as configured: %s", error)
+else:
+    DATABASE_URL = _choice.url
+    DATABASE_STANDBY_URL = _choice.standby_url
+    if _choice.failover:
+        DATABASE_STATE = {"active": "standby", "reason": _choice.reason}
+        logger.warning(
+            "Primary database unavailable; running on the standby database: %s",
+            _choice.reason,
+        )
+        if not _choice.sticky:
+            try:
+                mark_failover(DATABASE_URL, _choice.reason)
+            except Exception:  # noqa: BLE001 - the failover still works unrecorded
+                logger.exception("Could not record the database failover")
 database = SQLAlchemyDatabaseProvider(DATABASE_URL)
 engine = database.engine
 SessionLocal = database.sessions
 storage = build_storage_provider(STORAGE_DIR)
 
-# Optional standby database. The primary still receives every write; the mirror
-# copies rows to the standby so a quota exhausted database can be swapped by
-# changing AURALITH_DB_URL and restarting. Set it to 0 to sync only by hand.
-DATABASE_STANDBY_URL = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
-DB_MIRROR_INTERVAL_SECONDS = int(os.getenv("AURALITH_DB_MIRROR_INTERVAL_SECONDS", "900"))
 db_mirror = None
 if DATABASE_STANDBY_URL:
     try:

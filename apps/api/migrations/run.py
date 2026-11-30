@@ -6,6 +6,11 @@ dies with "No 'script_location' key found in configuration", a message that says
 nothing about the real cause. This entry point builds the same configuration in
 code from its own location, so the only thing it depends on is this package's
 path inside the image.
+
+The database is chosen before migrating: when the primary rejects connections
+(for example because it exhausted its plan quota) the standby from
+``AURALITH_DB_STANDBY_URL`` is migrated and the API starts on it instead of
+failing the deploy.
 """
 
 import os
@@ -40,23 +45,22 @@ def _upgrade() -> None:
     command.upgrade(config, "head")
 
 
-def migrate_standby() -> None:
-    """Keep the standby schema at head so a failover needs no manual step.
+def _primary_url() -> str:
+    url = os.getenv("AURALITH_DB_URL", "").strip()
+    if url:
+        return url
+    data_dir = Path(os.getenv("AURALITH_DATA_DIR", "./data")).resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{data_dir / 'auralith.db'}"
 
-    A standby that is unreachable or paused must never stop the API from starting,
-    so failures are reported and ignored; the rows are copied later by the mirror.
-    """
-    standby = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
-    primary = os.getenv("AURALITH_DB_URL", "").strip()
-    if not standby or standby == primary:
-        return
+
+def _migrate(url: str, label: str) -> None:
+    """Migrate one database; the Alembic environment reads AURALITH_DB_URL."""
     previous = os.environ.get("AURALITH_DB_URL")
-    os.environ["AURALITH_DB_URL"] = standby
+    os.environ["AURALITH_DB_URL"] = url
     try:
-        print("Applying migrations to the standby database", flush=True)
+        print(f"Applying migrations to the {label} database", flush=True)
         _upgrade()
-    except Exception as error:  # noqa: BLE001 - never block startup on the standby
-        print(f"WARNING: standby database migrations failed: {error}", flush=True)
     finally:
         if previous is None:
             os.environ.pop("AURALITH_DB_URL", None)
@@ -68,9 +72,28 @@ def main() -> int:
     for root in _import_roots(MIGRATIONS_DIR):
         if str(root) not in sys.path:
             sys.path.insert(0, str(root))
+
+    from apps.api.infrastructure.database.failover import resolve_database
+
+    standby = os.getenv("AURALITH_DB_STANDBY_URL", "").strip()
+    timeout = float(os.getenv("AURALITH_DB_PROBE_TIMEOUT_SECONDS", "10"))
+    choice = resolve_database(_primary_url(), standby, timeout)
+    if choice.failover:
+        print(
+            "WARNING: the primary database is not answering; using the standby "
+            f"database instead: {choice.reason}",
+            flush=True,
+        )
     print(f"Applying database migrations from {MIGRATIONS_DIR}", flush=True)
-    _upgrade()
-    migrate_standby()
+    _migrate(choice.url, "active")
+    if choice.standby_url:
+        # A standby that is unreachable or paused must never stop the API from
+        # starting, so failures are reported and ignored; the rows are copied
+        # later by the mirror.
+        try:
+            _migrate(choice.standby_url, "standby")
+        except Exception as error:  # noqa: BLE001 - never block startup on the standby
+            print(f"WARNING: standby database migrations failed: {error}", flush=True)
     return 0
 
 
