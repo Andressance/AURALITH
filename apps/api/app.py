@@ -11,7 +11,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError, TimeoutError as DatabaseTimeoutError
+from sqlalchemy.exc import (
+    OperationalError,
+    SQLAlchemyError,
+    TimeoutError as DatabaseTimeoutError,
+)
 
 from apps.api.accounts import bootstrap_owner
 from apps.api.core.security import (
@@ -65,7 +69,7 @@ def seed_storage_usage() -> None:
                 .where(Track.storage_provider.isnot(None))
                 .group_by(Track.storage_provider)
             ).all()
-    except OperationalError:
+    except SQLAlchemyError:
         # Older schema without the column: the next uploads create it with alembic.
         logger.warning("Could not read storage usage from the database yet")
         return
@@ -80,7 +84,8 @@ def apply_stored_storage_mode() -> None:
     try:
         with SessionLocal() as db:
             stored = get_setting(db, STORAGE_MODE_KEY)
-    except OperationalError:
+    except SQLAlchemyError:
+        # A preference must never stop the API from starting.
         return
     if not stored:
         return

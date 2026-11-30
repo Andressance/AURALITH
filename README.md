@@ -759,14 +759,13 @@ AURALITH_STORAGE_PROVIDERS='[
 - Las subidas se escriben en **todos** los backends; si uno falla, la subida termina bien mientras quede uno sano.
 - Las lecturas prueban en orden y caen al siguiente cuando el primero está caído o no tiene el archivo; se recuerda cuál sirvió para no repetir la búsqueda.
 - Los borrados se aplican en todos.
-- `AURALITH_STORAGE_MIRROR=false` escribe solo en el primero que acepte y usa el resto como respaldo de lectura.
 
 Cada entrada solo necesita `type`; los campos que omitas se leen de las variables propias del proveedor (`AURALITH_GDRIVE_*`, `SUPABASE_*`, `NEON_*`).
 
 `AURALITH_STORAGE_MODE` decide qué hacen las subidas cuando hay varios backends:
 
 - `mirror` (por defecto): cada canción se copia en todos. Es lo más seguro frente a una caída, pero gasta cuota en cada proveedor.
-- `failover`: se queda en el primero que acepte la escritura; los demás solo sirven lecturas de respaldo.
+- `failover`: se queda en el primero que acepte la escritura; los demás solo sirven lecturas de respaldo. Es lo que hacía `AURALITH_STORAGE_MIRROR=false`, que se sigue leyendo como alias.
 - `balance`: cada canción va **a uno solo**, el backend que menos canciones tiene. Así Neon y Supabase se reparten espacio y ancho de banda de reproducción en vez de duplicar todo. Si el elegido está lleno o caído, la subida pasa al siguiente.
 
 El propietario puede cambiar entre **Copias** y **Repartido** desde la sección *Almacenamiento* del perfil, sin tocar Render: la elección se guarda en la base (`instance_settings`), se aplica al momento y sobrevive a reinicios. `AURALITH_STORAGE_MODE` solo marca el valor inicial cuando aún no hay nada guardado.

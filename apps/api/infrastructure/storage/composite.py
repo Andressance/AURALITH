@@ -7,7 +7,7 @@ Three modes, chosen with ``AURALITH_STORAGE_MODE``:
     them in turn, so one dead or full backend does not take the library down.
 ``failover``
     Uploads go to the first provider that accepts and the rest are only a
-    fallback for later reads (what ``AURALITH_STORAGE_MIRROR=false`` used to do).
+    fallback for later reads (the old ``AURALITH_STORAGE_MIRROR=false``).
 ``balance``
     Every upload goes to a single provider: the one holding the fewest objects.
     Songs are spread across the backends instead of duplicated, so storage and
@@ -29,20 +29,18 @@ MODES = {"mirror", "failover", "balance"}
 
 
 class MultiStorageProvider:
-    def __init__(self, providers, mirror: bool = True, labels=None, mode: str | None = None):
+    def __init__(self, providers, mode: str | None = None, labels=None):
         providers = list(providers)
         if not providers:
             raise RuntimeError("MultiStorageProvider needs at least one provider")
         self.providers = providers
-        self.mirror = bool(mirror)
-        self.mode = (mode or ("mirror" if self.mirror else "failover")).strip().lower()
+        self.mode = (mode or "mirror").strip().lower()
         if self.mode not in MODES:
             raise RuntimeError(
                 f"Unknown storage mode '{self.mode}'; use one of: {', '.join(sorted(MODES))}"
             )
         self.labels = self._unique_labels(labels or [type(p).__name__ for p in providers])
         self._load = {label: 0 for label in self.labels}
-        self._sources: dict[str, int] = {}
         self._hints: dict[str, int] = {}
         self._lock = threading.Lock()
 
@@ -88,16 +86,11 @@ class MultiStorageProvider:
             )
         with self._lock:
             self.mode = mode
-            self.mirror = mode == "mirror"
         return mode
 
     def index_for_label(self, label: str) -> int | None:
         label = (label or "").strip().lower()
         return self.labels.index(label) if label in self.labels else None
-
-    def most_loaded_label(self) -> str:
-        with self._lock:
-            return max(self._load.items(), key=lambda item: (item[1], item[0]))[0]
 
     def locate(self, key: str) -> str | None:
         """Label of the backend that stored (or last served) this key, if known."""
@@ -106,6 +99,18 @@ class MultiStorageProvider:
             if index is None or not 0 <= index < len(self.providers):
                 return None
             return self.labels[index]
+
+    def prefer(self, key: str, label: str | None) -> None:
+        """Start the next read of a key at the backend recorded in the database.
+
+        Without it, a cold read of a song kept on the second quota costs a failed
+        request on the first one. An unknown label is ignored.
+        """
+        index = self.index_for_label(label) if label else None
+        if index is None:
+            return
+        with self._lock:
+            self._hints[key] = index
 
     # -- ordering ----------------------------------------------------------
     def _ordered(self, key: str):
@@ -142,7 +147,7 @@ class MultiStorageProvider:
             single = True
         else:
             order = list(range(len(self.providers)))
-            single = not self.mirror
+            single = self.mode != "mirror"
         failures = []
         written = 0
         for index in order:
@@ -239,7 +244,6 @@ class MultiStorageProvider:
                 )
         with self._lock:
             index = self._hints.pop(key, None)
-            self._sources.pop(key, None)
         if index is not None and 0 <= index < len(self.providers):
             self._count(index, -1)
         if first_error is not None:
@@ -265,7 +269,6 @@ class MultiStorageProvider:
         target.upload(key, content, content_type)
         if target.size(key) != size:
             raise RuntimeError(f"Size mismatch after moving {key}")
-        previous = None
         with self._lock:
             previous = self._hints.get(key)
         for index, provider in enumerate(self.providers):
@@ -284,7 +287,6 @@ class MultiStorageProvider:
                 )
         with self._lock:
             self._hints[key] = target_index
-            self._sources[key] = target_index
         if previous is not None and previous != target_index and 0 <= previous < len(self.providers):
             self._count(previous, -1)
         self._count(target_index)

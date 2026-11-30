@@ -106,7 +106,10 @@ def build_storage_provider(default_local_root):
     providers = [build_provider(spec, default_local_root) for spec in specs]
     if len(providers) == 1:
         return providers[0]
-    mirror = os.getenv("AURALITH_STORAGE_MIRROR", "true").strip().lower() != "false"
-    mode = os.getenv("AURALITH_STORAGE_MODE", "").strip().lower() or None
+    mode = os.getenv("AURALITH_STORAGE_MODE", "").strip().lower()
+    if not mode:
+        # AURALITH_STORAGE_MIRROR=false is the old spelling of the failover mode.
+        legacy = os.getenv("AURALITH_STORAGE_MIRROR", "true").strip().lower()
+        mode = "failover" if legacy == "false" else "mirror"
     labels = [_spec_type(spec) for spec in specs]
-    return MultiStorageProvider(providers, mirror=mirror, labels=labels, mode=mode)
+    return MultiStorageProvider(providers, mode=mode, labels=labels)

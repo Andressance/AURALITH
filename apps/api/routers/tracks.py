@@ -234,6 +234,11 @@ def stream_track(
         raise HTTPException(status_code=404, detail="Track not found")
     stored_path = track.stored_path
     mime_type = track.mime_type
+    # Ask the backend the file was stored on first: without the hint a song kept
+    # on the second quota costs a failed request on the first one every time.
+    hint = getattr(storage, "prefer", None)
+    if callable(hint):
+        hint(stored_path, track.storage_provider)
     # Return the pooled connection before streaming: the response body can last
     # for minutes and must not keep a database connection checked out.
     db.close()

@@ -19,7 +19,7 @@ Audio files are not copied here; that is the storage layer's job.
 import logging
 import threading
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import Integer, delete, insert, select, text, update
 
 from apps.api.infrastructure.database.sqlalchemy_provider import SQLAlchemyDatabaseProvider
 from apps.api.models import Base
@@ -27,6 +27,23 @@ from apps.api.models import Base
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 500
+
+
+def sequence_reset_sql(table) -> str | None:
+    """SQL that moves a PostgreSQL serial sequence past the copied rows.
+
+    Rows are inserted with their explicit ids, which does not advance the
+    sequence of the standby. Without this, the first new account or song after a
+    failover would collide with an id that is already taken.
+    """
+    primary_key = next(iter(table.primary_key.columns))
+    if not isinstance(primary_key.type, Integer):
+        return None
+    return (
+        f"SELECT setval(pg_get_serial_sequence('\"{table.name}\"', '{primary_key.name}'), "
+        f"COALESCE((SELECT MAX({primary_key.name}) FROM \"{table.name}\"), 1), "
+        f"(SELECT COUNT(*) FROM \"{table.name}\") > 0)"
+    )
 
 
 class DatabaseMirror:
@@ -94,6 +111,11 @@ class DatabaseMirror:
                         tables[table.name] = {"rows": 0, "removed": self._prune(target, table, keep)}
                     for table in self.tables:
                         tables[table.name]["rows"] = self._merge(source, target, table)
+                    if target.get_bind().dialect.name == "postgresql":
+                        for table in self.tables:
+                            statement = sequence_reset_sql(table)
+                            if statement:
+                                target.execute(text(statement))
                     target.commit()
                 except Exception as error:
                     target.rollback()

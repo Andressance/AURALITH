@@ -5,12 +5,12 @@ import json
 import pytest
 from sqlalchemy import select
 
-from apps.api.infrastructure.database.mirror import DatabaseMirror
+from apps.api.infrastructure.database.mirror import DatabaseMirror, sequence_reset_sql
 from apps.api.infrastructure.database.sqlalchemy_provider import SQLAlchemyDatabaseProvider
 from apps.api.infrastructure.storage.composite import MultiStorageProvider
 from apps.api.infrastructure.storage.factory import build_storage_provider
 from apps.api.infrastructure.storage.local import LocalStorageProvider
-from apps.api.models import Base, Track, User
+from apps.api.models import Base, InstanceSetting, Track, User
 
 
 class CountingProvider:
@@ -20,6 +20,7 @@ class CountingProvider:
         self.inner = LocalStorageProvider(root)
         self.full = full
         self.uploaded: list[str] = []
+        self.opened: list[str] = []
 
     def upload(self, key, content, content_type):
         if self.full:
@@ -28,6 +29,7 @@ class CountingProvider:
         return self.inner.upload(key, content, content_type)
 
     def open(self, key, start=None, end=None):
+        self.opened.append(key)
         return self.inner.open(key, start=start, end=end)
 
     def size(self, key):
@@ -96,6 +98,27 @@ def test_balance_reads_the_copy_from_whichever_backend_has_it(tmp_path):
     with storage.open("tracks/only-supabase.mp3", start=0, end=6) as stream:
         assert stream.read() == b"payload"
     assert storage.size("tracks/only-supabase.mp3") == 7
+
+
+def test_prefer_starts_the_read_at_the_recorded_backend(tmp_path):
+    first = CountingProvider(tmp_path / "a")
+    second = CountingProvider(tmp_path / "b")
+    storage = MultiStorageProvider(
+        [first, second], mode="balance", labels=["neon", "supabase"]
+    )
+    storage.seed({"neon": 5, "supabase": 0})
+    storage.upload("tracks/on-supabase.mp3", b"payload", "audio/mpeg")
+
+    # A restarted API has no read hints of its own and gets them from the row.
+    fresh = MultiStorageProvider(
+        [first, second], mode="balance", labels=["neon", "supabase"]
+    )
+    fresh.prefer("tracks/on-supabase.mp3", "supabase")
+    with fresh.open("tracks/on-supabase.mp3") as stream:
+        assert stream.read() == b"payload"
+
+    assert first.opened == []
+    assert second.opened == ["tracks/on-supabase.mp3"]
 
 
 def test_move_copies_to_the_target_and_removes_the_other_copies(tmp_path):
@@ -211,6 +234,16 @@ def test_mirror_copies_rows_and_removals(mirrored_databases):
     with standby.sessions() as db:
         assert db.scalars(select(Track)).all() == []
         assert db.scalars(select(User)).all() != []
+
+
+def test_sequence_reset_only_covers_integer_keys():
+    statement = sequence_reset_sql(Track.__table__)
+
+    assert statement is not None
+    assert "pg_get_serial_sequence('\"tracks\"', 'id')" in statement
+    assert "MAX(id)" in statement
+    # A text primary key (instance settings) has no sequence to advance.
+    assert sequence_reset_sql(InstanceSetting.__table__) is None
 
 
 def test_mirror_refuses_the_primary_as_standby(mirrored_databases):
