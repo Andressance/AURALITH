@@ -58,3 +58,7 @@ if not MEDIA_SECRET:
         "AURALITH_MEDIA_SECRET is not set; media URLs will stop working after a restart"
     )
 MEDIA_URL_TTL_SECONDS = int(os.getenv("AURALITH_MEDIA_URL_TTL_SECONDS", str(6 * 60 * 60)))
+# Playback redirects the browser to a signed storage URL, so audio is downloaded
+# straight from Neon or Supabase and never crosses this server. Set it to false
+# to stream through the API again.
+STORAGE_REDIRECTS = os.getenv("AURALITH_STORAGE_REDIRECTS", "true").strip().lower() != "false"

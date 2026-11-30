@@ -19,6 +19,7 @@ class CountingProvider:
     def __init__(self, root, full=False):
         self.inner = LocalStorageProvider(root)
         self.full = full
+        self.unavailable = False
         self.uploaded: list[str] = []
         self.opened: list[str] = []
 
@@ -36,10 +37,23 @@ class CountingProvider:
         return self.inner.size(key)
 
     def exists(self, key):
+        if self.unavailable:
+            raise OSError("backend unavailable")
         return self.inner.exists(key)
 
     def delete(self, key):
         self.inner.delete(key)
+
+
+class SigningProvider(CountingProvider):
+    """Backend that can hand out a direct-download URL, like Neon or Supabase."""
+
+    def __init__(self, root, base):
+        super().__init__(root)
+        self.base = base
+
+    def signed_url(self, key, expires_in=3600):
+        return f"{self.base}/{key}?expires={expires_in}"
 
 
 def test_balance_splits_uploads_between_backends(tmp_path):
@@ -119,6 +133,59 @@ def test_prefer_starts_the_read_at_the_recorded_backend(tmp_path):
 
     assert first.opened == []
     assert second.opened == ["tracks/on-supabase.mp3"]
+
+
+def test_signed_url_comes_from_the_backend_that_holds_the_song(tmp_path):
+    first = SigningProvider(tmp_path / "a", "https://neon.example")
+    second = SigningProvider(tmp_path / "b", "https://supabase.example")
+    storage = MultiStorageProvider(
+        [first, second], mode="balance", labels=["neon", "supabase"]
+    )
+    storage.seed({"neon": 3, "supabase": 0})
+    storage.upload("tracks/direct.mp3", b"audio", "audio/mpeg")
+
+    url = storage.signed_url("tracks/direct.mp3", 600)
+
+    assert url == "https://supabase.example/tracks/direct.mp3?expires=600"
+
+
+def test_signed_url_skips_a_backend_that_cannot_serve(tmp_path):
+    first = SigningProvider(tmp_path / "a", "https://neon.example")
+    second = SigningProvider(tmp_path / "b", "https://supabase.example")
+    storage = MultiStorageProvider(
+        [first, second], mode="mirror", labels=["neon", "supabase"]
+    )
+    storage.upload("tracks/copied.mp3", b"audio", "audio/mpeg")
+    # The track row says Neon, which has since hit its quota.
+    storage.prefer("tracks/copied.mp3", "neon")
+    first.unavailable = True
+
+    url = storage.signed_url("tracks/copied.mp3", 600)
+
+    assert url == "https://supabase.example/tracks/copied.mp3?expires=600"
+
+
+def test_signed_url_is_none_when_no_backend_can_sign(tmp_path):
+    storage = MultiStorageProvider(
+        [CountingProvider(tmp_path / "a"), CountingProvider(tmp_path / "b")],
+        mode="mirror",
+    )
+    storage.upload("tracks/local.mp3", b"audio", "audio/mpeg")
+
+    assert storage.signed_url("tracks/local.mp3", 600) is None
+
+
+def test_signed_url_is_none_when_every_backend_fails(tmp_path):
+    first = SigningProvider(tmp_path / "a", "https://neon.example")
+    second = SigningProvider(tmp_path / "b", "https://supabase.example")
+    storage = MultiStorageProvider(
+        [first, second], mode="mirror", labels=["neon", "supabase"]
+    )
+    storage.upload("tracks/down.mp3", b"audio", "audio/mpeg")
+    first.unavailable = True
+    second.unavailable = True
+
+    assert storage.signed_url("tracks/down.mp3", 600) is None
 
 
 def test_move_copies_to_the_target_and_removes_the_other_copies(tmp_path):

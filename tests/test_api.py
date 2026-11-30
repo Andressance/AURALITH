@@ -599,6 +599,79 @@ def login_rate_limiter_reset():
     login_rate_limiter.attempts.clear()
 
 
+def _track_for_stream(key: str, sha: str) -> int:
+    from apps.api.models import User
+
+    with SessionLocal() as db:
+        owner = db.query(User).filter(User.username == "owner").first()
+        track = Track(
+            user_id=owner.id,
+            title=sha,
+            sha256=sha,
+            file_name=f"{sha}.mp3",
+            stored_path=key,
+            mime_type="audio/mpeg",
+        )
+        db.add(track)
+        db.commit()
+        return track.id
+
+
+def test_stream_redirects_to_a_signed_storage_url(monkeypatch):
+    login()
+    key = "redirect-stream.mp3"
+    storage.upload(key, b"abcdef", "audio/mpeg")
+    track_id = _track_for_stream(key, "redirect-stream")
+    import apps.api.routers.tracks as tracks_router
+
+    class SigningStorage:
+        def prefer(self, stored_path, label):
+            pass
+
+        def signed_url(self, stored_path, expires_in):
+            return f"https://storage.example/{stored_path}?expires={expires_in}"
+
+    monkeypatch.setattr(tracks_router, "storage", SigningStorage())
+
+    response = client.get(
+        f"/api/tracks/{track_id}/stream", follow_redirects=False
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://storage.example/")
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_stream_proxies_when_the_backend_cannot_sign(monkeypatch):
+    login()
+    key = "proxy-stream.mp3"
+    storage.upload(key, b"abcdef", "audio/mpeg")
+    track_id = _track_for_stream(key, "proxy-stream")
+    monkeypatch.setattr(
+        storage, "signed_url", lambda stored_path, expires_in: None, raising=False
+    )
+
+    response = client.get(f"/api/tracks/{track_id}/stream")
+
+    assert response.status_code == 200
+    assert response.content == b"abcdef"
+
+
+def test_stream_can_keep_streaming_through_the_api(monkeypatch):
+    login()
+    key = "switch-stream.mp3"
+    storage.upload(key, b"abcdef", "audio/mpeg")
+    track_id = _track_for_stream(key, "switch-stream")
+    import apps.api.routers.tracks as tracks_router
+
+    monkeypatch.setattr(tracks_router, "STORAGE_REDIRECTS", False)
+
+    response = client.get(f"/api/tracks/{track_id}/stream")
+
+    assert response.status_code == 200
+    assert response.content == b"abcdef"
+
+
 def test_media_urls_are_signed_and_query_tokens_are_rejected():
     login()
     key = "signed-media-test.mp3"

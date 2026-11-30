@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from mutagen import File as MutagenFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -33,7 +33,7 @@ from apps.api.models import (
     Track,
     User,
 )
-from apps.api.runtime import storage
+from apps.api.runtime import MEDIA_URL_TTL_SECONDS, STORAGE_REDIRECTS, storage
 from apps.api.serializers import track_to_dict
 
 logger = logging.getLogger(__name__)
@@ -239,6 +239,20 @@ def stream_track(
     hint = getattr(storage, "prefer", None)
     if callable(hint):
         hint(stored_path, track.storage_provider)
+    # A backend that can sign a URL serves the audio straight to the browser, so
+    # this server only answers the redirect instead of carrying every byte.
+    if STORAGE_REDIRECTS:
+        sign = getattr(storage, "signed_url", None)
+        if callable(sign):
+            direct = sign(stored_path, MEDIA_URL_TTL_SECONDS)
+            if direct:
+                db.close()
+                return RedirectResponse(
+                    direct,
+                    status_code=302,
+                    # Never cache the redirect: it carries a URL that expires.
+                    headers={"Cache-Control": "no-store"},
+                )
     # Return the pooled connection before streaming: the response body can last
     # for minutes and must not keep a database connection checked out.
     db.close()

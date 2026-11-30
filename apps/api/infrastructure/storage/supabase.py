@@ -1,8 +1,14 @@
+import json
+import logging
 import os
 from urllib.parse import quote
 from urllib.request import Request
 from urllib import request as urllib_request
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
+
+MAX_SIGNED_SECONDS = 7 * 24 * 60 * 60
 
 
 class SupabaseStorageProvider:
@@ -87,9 +93,32 @@ class SupabaseStorageProvider:
     def size(self, key: str) -> int:
         endpoint = f"{self.url}/storage/v1/object/info/{quote(self.bucket)}/{quote(key, safe='/')}"
         with self._open(Request(endpoint, headers=self._headers())) as response:
-            import json
             metadata = json.load(response)
         size = metadata.get("metadata", {}).get("size")
         if size is None:
             raise FileNotFoundError(key)
         return int(size)
+
+    def signed_url(self, key: str, expires_in: int = 3600) -> str | None:
+        """Time-limited URL for a private bucket, served by Supabase itself."""
+        endpoint = f"{self.url}/storage/v1/object/sign/{quote(self.bucket)}/{quote(key, safe='/')}"
+        expires = max(60, min(int(expires_in), MAX_SIGNED_SECONDS))
+        request = Request(
+            endpoint,
+            data=json.dumps({"expiresIn": expires}).encode(),
+            method="POST",
+            headers=self._headers({"Content-Type": "application/json"}),
+        )
+        try:
+            with self._open(request) as response:
+                signed = json.load(response).get("signedURL")
+        except Exception:  # noqa: BLE001 - playback falls back to the API proxy
+            logger.warning("Could not sign %s for direct download", key, exc_info=True)
+            return None
+        if not signed:
+            return None
+        if signed.startswith("http"):
+            return signed
+        if signed.startswith("/storage/v1"):
+            return f"{self.url}{signed}"
+        return f"{self.url}/storage/v1{signed}"

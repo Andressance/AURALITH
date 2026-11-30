@@ -197,6 +197,34 @@ class MultiStorageProvider:
             raise last_error
         raise FileNotFoundError(key)
 
+    def signed_url(self, key: str, expires_in: int = 3600) -> str | None:
+        """A direct-download URL from the backend that actually holds the key.
+
+        Signing does not touch the object, so the copy is confirmed first: a stale
+        hint, a paused backend or an exhausted quota falls through to the next
+        provider, and ``None`` leaves the caller streaming through the API.
+        """
+        for provider in self._ordered(key):
+            sign = getattr(provider, "signed_url", None)
+            if not callable(sign):
+                continue
+            try:
+                if not provider.exists(key):
+                    continue
+            except Exception as error:  # noqa: BLE001 - try the next backend
+                logger.warning(
+                    "Storage provider %s could not confirm %s: %s",
+                    type(provider).__name__,
+                    key,
+                    error,
+                )
+                continue
+            url = sign(key, expires_in)
+            if url:
+                self._remember(key, provider)
+                return url
+        return None
+
     def size(self, key: str) -> int:
         last_error = None
         for provider in self._ordered(key):

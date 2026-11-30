@@ -48,6 +48,12 @@ All notable changes to Auralith are documented here. The format follows
   `GET`/`POST /api/maintenance/storage/settings` back the buttons, and
   `AURALITH_STORAGE_MODE` is only the initial default.
 - `tracks.storage_provider` records which quota holds each file.
+- Playback leaves the server: `GET /api/tracks/{id}/stream` answers `302` to a signed
+  storage URL when the backend can sign one (Neon's S3 endpoint, Supabase Storage), so the
+  browser downloads the audio straight from the backend and the API spends no bandwidth on
+  it. The HMAC media signature is still required, a backend that cannot sign or confirm the
+  file falls back to streaming through the API, and `AURALITH_STORAGE_REDIRECTS=false`
+  disables the redirect.
 
 ### Fixed
 
