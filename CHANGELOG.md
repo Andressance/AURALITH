@@ -58,6 +58,9 @@ All notable changes to Auralith are documented here. The format follows
 
 - Listening statistics start with the first playback after this release; past plays are
   not reconstructed.
+- Browser tests only run against a local instance: a non-loopback target is skipped
+  unless `AURALITH_E2E_ALLOW_REMOTE=1`, and the Render host is always refused, so a test
+  run cannot spend the deployment's monthly bandwidth.
 
 ## [1.3.0] — 2026-11-25
 

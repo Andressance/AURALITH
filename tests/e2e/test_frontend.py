@@ -1,21 +1,21 @@
 """Browser tests for core screens: login, playlists, playback, logout, mobile layout.
 
-Same environment as the other e2e tests (AURALITH_E2E_URL, AURALITH_E2E_PASSWORD). The
-account needs at least one track in its library.
+Same environment as the other e2e tests (AURALITH_E2E_URL, AURALITH_E2E_PASSWORD),
+pointed at a local instance. The account needs at least one track in its library.
 """
 
-import os
 import time
 import uuid
 
 import pytest
 
-E2E_URL = os.getenv("AURALITH_E2E_URL", "").rstrip("/")
-E2E_PASSWORD = os.getenv("AURALITH_E2E_PASSWORD", "")
+from e2e_support import e2e_password, e2e_skip_reason, e2e_url
 
-pytestmark = pytest.mark.skipif(
-    not (E2E_URL and E2E_PASSWORD), reason="set AURALITH_E2E_URL and AURALITH_E2E_PASSWORD"
-)
+E2E_URL = e2e_url()
+E2E_PASSWORD = e2e_password()
+
+skip_reason = e2e_skip_reason()
+pytestmark = pytest.mark.skipif(skip_reason is not None, reason=skip_reason or "")
 
 
 def _open_login(page):
