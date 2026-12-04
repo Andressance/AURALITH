@@ -1111,7 +1111,7 @@ El sistema de amigos local está implementado: todos los usuarios pertenecen a l
 - Aceptar o rechazar una solicitud recibida.
 - Cancelar una solicitud enviada.
 - Eliminar un amigo.
-- Bloquear y desbloquear a otro usuario; mientras está bloqueado no puede enviar solicitudes.
+- Bloquear y desbloquear a otro usuario; mientras está bloqueado no puede enviar solicitudes, y el bloqueo revoca los shares de playlist entre ambos en los dos sentidos e impide que cualquiera de los dos vuelva a compartir playlists con el otro mientras dure.
 - Compartir playlists con amigos, reutilizando los shares con rol de solo lectura o editor que ya existían.
 
 Ser amigo no da acceso a la biblioteca, a las canciones ni a las playlists de nadie: cada playlist se sigue compartiendo una a una y se puede revocar. La búsqueda de usuarios y los perfiles públicos no están implementados.

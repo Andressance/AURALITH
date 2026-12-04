@@ -524,6 +524,9 @@ def share_playlist(
         raise HTTPException(status_code=404, detail="User not found")
     if account.id == user.id:
         raise HTTPException(status_code=400, detail="You already own this playlist")
+    # A block has to hold in both directions, including sharing by username.
+    if friendships.is_blocked(db, user.id, account.id):
+        raise HTTPException(status_code=403, detail="Friendship unavailable")
     existing = db.scalar(
         select(PlaylistShare).where(
             PlaylistShare.playlist_id == playlist_id,

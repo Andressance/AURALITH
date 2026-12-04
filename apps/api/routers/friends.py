@@ -4,7 +4,8 @@ Friendships are strictly local to this instance and opt-in in both directions:
 a request stays ``pending`` until the addressee accepts it. Blocking hides both
 accounts from each other and refuses new requests. Nothing here exposes a
 library, a track or a playlist; playlist access is still granted one playlist at
-a time through the existing share endpoints.
+a time through the existing share endpoints, and blocking revokes those shares
+in both directions.
 """
 
 import logging
@@ -208,7 +209,12 @@ def block_account(
     db: Annotated[Session, Depends(db_session)],
     user: Annotated[User, Depends(current_user)],
 ):
-    """Refuse contact with an account, cancelling any request in between."""
+    """Refuse contact with an account, revoking access in both directions.
+
+    Any pending or accepted friendship is replaced with the block, and every
+    playlist share between the pair is deleted so neither side keeps access to
+    the other's playlists.
+    """
     if account_id == user.id:
         raise HTTPException(status_code=400, detail="You cannot block yourself")
     _account_by_id(db, account_id)
@@ -226,8 +232,14 @@ def block_account(
         row.addressee_id = account_id
         row.status = "blocked"
         row.responded_at = _now()
+    revoked = friendships.revoke_shares(db, user.id, account_id)
     db.commit()
-    logger.info("Account %s blocked account %s", user.id, account_id)
+    logger.info(
+        "Account %s blocked account %s, revoking %s playlist share(s)",
+        user.id,
+        account_id,
+        revoked,
+    )
     return _overview(db, user)
 
 

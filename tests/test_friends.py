@@ -169,3 +169,78 @@ def test_block_cancel_decline_and_remove():
     remaining = [row["user"]["username"] for row in client.get("/api/friends").json()["friends"]]
     assert "friendblock" not in remaining
     assert blocker.get("/api/friends").json()["friends"] == []
+
+
+def test_block_revokes_playlist_shares_both_ways():
+    login()
+    blocked_client, blocked_account = make_guest("friendrevoke", "Friend Revoke")
+
+    assert client.post("/api/friends/requests", json={"username": "friendrevoke"}).status_code == 200
+    request_id = blocked_client.get("/api/friends").json()["incoming"][0]["request_id"]
+    assert blocked_client.post(f"/api/friends/requests/{request_id}/accept").status_code == 200
+
+    mine = client.post("/api/playlists", json={"name": "Shared by owner"}).json()
+    theirs = blocked_client.post("/api/playlists", json={"name": "Shared by friend"}).json()
+    assert client.post(
+        f"/api/playlists/{mine['id']}/shares/friends/{blocked_account['id']}",
+        json={"role": "viewer"},
+    ).status_code == 200
+    assert blocked_client.post(
+        f"/api/playlists/{theirs['id']}/shares",
+        json={"username": "owner", "role": "editor"},
+    ).status_code == 200
+
+    # Both directions are open before the block.
+    assert mine["id"] in [item["id"] for item in blocked_client.get("/api/playlists").json()]
+    assert theirs["id"] in [item["id"] for item in client.get("/api/playlists").json()]
+
+    blocked = client.post(f"/api/friends/{blocked_account['id']}/block")
+    assert blocked.status_code == 200
+    assert [row["user"]["username"] for row in blocked.json()["blocked"]] == ["friendrevoke"]
+
+    # Blocking revoked the shares in both directions: neither side keeps access.
+    assert all(item["id"] != mine["id"] for item in blocked_client.get("/api/playlists").json())
+    assert blocked_client.get(f"/api/playlists/{mine['id']}").status_code == 404
+    assert all(item["id"] != theirs["id"] for item in client.get("/api/playlists").json())
+    assert client.get(f"/api/playlists/{theirs['id']}").status_code == 404
+    assert client.get(f"/api/playlists/{mine['id']}/shares").json() == []
+    assert blocked_client.get(f"/api/playlists/{theirs['id']}/shares").json() == []
+
+    # The playlists themselves still belong to their owners.
+    assert client.get(f"/api/playlists/{mine['id']}").status_code == 200
+    assert blocked_client.get(f"/api/playlists/{theirs['id']}").status_code == 200
+
+
+def test_blocked_accounts_cannot_share_playlists_again():
+    login()
+    blocked_client, blocked_account = make_guest("friendshareblock", "Friend Share Block")
+
+    mine = client.post("/api/playlists", json={"name": "Owner after block"}).json()
+    theirs = blocked_client.post("/api/playlists", json={"name": "Friend after block"}).json()
+
+    assert client.post(f"/api/friends/{blocked_account['id']}/block").status_code == 200
+
+    # The blocker cannot hand access back to the blocked account by username...
+    refused = client.post(
+        f"/api/playlists/{mine['id']}/shares",
+        json={"username": "friendshareblock", "role": "viewer"},
+    )
+    assert refused.status_code == 403
+    # ...and the blocked account cannot share their playlists with the blocker.
+    refused = blocked_client.post(
+        f"/api/playlists/{theirs['id']}/shares",
+        json={"username": "owner", "role": "editor"},
+    )
+    assert refused.status_code == 403
+
+    assert client.get(f"/api/playlists/{mine['id']}/shares").json() == []
+    assert blocked_client.get(f"/api/playlists/{theirs['id']}/shares").json() == []
+    assert all(item["id"] != theirs["id"] for item in client.get("/api/playlists").json())
+    assert all(item["id"] != mine["id"] for item in blocked_client.get("/api/playlists").json())
+
+    # Unblocking lifts the refusal; sharing is only closed while the block lasts.
+    assert client.delete(f"/api/friends/{blocked_account['id']}/block").status_code == 200
+    assert client.post(
+        f"/api/playlists/{mine['id']}/shares",
+        json={"username": "friendshareblock", "role": "viewer"},
+    ).status_code == 200

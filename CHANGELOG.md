@@ -21,8 +21,10 @@ All notable changes to Auralith are documented here. The format follows
 ### Added
 
 - Local friends: send, accept, decline and cancel requests by username, remove a friend
-  and block or unblock an account. A blocked account cannot send new requests back.
-  Friendships are mutual and local to the instance.
+  and block or unblock an account. A blocked account cannot send new requests back, and
+  blocking revokes every playlist share between the pair in both directions, and neither
+  side can share a playlist with the other while the block lasts. Friendships are mutual
+  and local to the instance.
 - Share a playlist with a friend in one click from the share panel, reusing the existing
   viewer/editor shares; a non-friend is refused with 403 and removing the friend leaves
   already-granted playlist access untouched.

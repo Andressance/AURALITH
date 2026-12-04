@@ -9,7 +9,7 @@ sharing a playlist through the existing ``playlist_shares`` table.
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from apps.api.models import Friendship
+from apps.api.models import Friendship, Playlist, PlaylistShare
 
 
 def find_pair(db: Session, first_id: int, second_id: int) -> Friendship | None:
@@ -31,6 +31,12 @@ def are_friends(db: Session, first_id: int, second_id: int) -> bool:
     return bool(row and row.status == "accepted")
 
 
+def is_blocked(db: Session, first_id: int, second_id: int) -> bool:
+    """True when either account blocked the other, whichever way the row points."""
+    row = find_pair(db, first_id, second_id)
+    return bool(row and row.status == "blocked")
+
+
 def rows_for(db: Session, user_id: int) -> list[Friendship]:
     """Every friendship row that involves one account, oldest first."""
     return list(
@@ -49,3 +55,30 @@ def rows_for(db: Session, user_id: int) -> list[Friendship]:
 
 def other_id(row: Friendship, user_id: int) -> int:
     return row.addressee_id if row.requester_id == user_id else row.requester_id
+
+
+def revoke_shares(db: Session, first_id: int, second_id: int) -> int:
+    """Drop every playlist share between two accounts, in both directions.
+
+    Blocking ends access rather than just the friendship: playlists ``first_id``
+    shared with ``second_id`` and playlists ``second_id`` shared with the first
+    are all revoked. Only the rows are removed; the playlists stay with their
+    owners.
+    """
+    removed = (
+        db.query(PlaylistShare)
+        .filter(
+            or_(
+                (PlaylistShare.user_id == first_id)
+                & PlaylistShare.playlist_id.in_(
+                    select(Playlist.id).where(Playlist.user_id == second_id)
+                ),
+                (PlaylistShare.user_id == second_id)
+                & PlaylistShare.playlist_id.in_(
+                    select(Playlist.id).where(Playlist.user_id == first_id)
+                ),
+            )
+        )
+        .delete(synchronize_session=False)
+    )
+    return int(removed or 0)
