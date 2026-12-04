@@ -20,6 +20,11 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Federation foundation (V2): an instance publishes its identity at
+  `GET /.well-known/auralith`, pairs with another instance by URL with a secret that is
+  shown once, and accepts HMAC-signed requests that are refused when stale or replayed.
+  `AURALITH_FEDERATION_ENABLED` keeps it off by default; remote friends and remote
+  libraries are not implemented yet.
 - Full-screen now-playing view in the style of a streaming app: large artwork, scrubable
   progress with elapsed and remaining time, transport controls, favorites, volume and a
   shortcut to the artist. It opens from the mini player and closes by pulling it down.

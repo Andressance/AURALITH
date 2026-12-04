@@ -1,0 +1,315 @@
+"""Federation foundation: identity, discovery, pairing, signatures and replay."""
+
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+from sqlalchemy import delete
+
+os.environ.setdefault("AURALITH_OWNER_USERNAME", "owner")
+os.environ.setdefault("AURALITH_OWNER_PASSWORD", "TestPassword123!")
+os.environ.setdefault("AURALITH_ALLOW_INSECURE_COOKIES", "true")
+os.environ.setdefault("AURALITH_COOKIE_SECURE", "false")
+os.environ.setdefault("AURALITH_ALLOW_VERCEL_ORIGINS", "false")
+os.environ.setdefault("AURALITH_CORS_ORIGINS", "https://auralith-smoky.vercel.app")
+
+if "apps.api.runtime" not in sys.modules:
+    # Running this file on its own: build the test schema with the real migrations,
+    # exactly as test_api does when the whole suite runs.
+    _data_dir = Path(tempfile.mkdtemp(prefix="auralith-federation-test-"))
+    os.environ.setdefault("AURALITH_DATA_DIR", str(_data_dir))
+    os.environ.setdefault("AURALITH_STORAGE_DIR", str(_data_dir / "music"))
+    os.environ.setdefault("AURALITH_DB_URL", f"sqlite:///{_data_dir / 'test.db'}")
+
+    from alembic import command
+    from alembic.config import Config
+
+    _project_root = Path(__file__).resolve().parents[1]
+    _config = Config(str(_project_root / "alembic.ini"))
+    _config.set_main_option(
+        "script_location", str(_project_root / "apps" / "api" / "migrations")
+    )
+    command.upgrade(_config, "head")
+
+from fastapi.testclient import TestClient
+
+from apps.api.app import app
+from apps.api.infrastructure.federation import discovery, identity, signing
+from apps.api.models import FederationNonce, RemoteInstance
+from apps.api.runtime import SessionLocal
+
+client = TestClient(app)
+VERIFY_PATH = "/api/federation/verify"
+
+
+def login():
+    response = client.post(
+        "/api/auth/login",
+        json={"username": "owner", "password": "TestPassword123!"},
+    )
+    assert response.status_code == 200
+    return client
+
+
+def _clear_federation_rows():
+    with SessionLocal() as db:
+        db.execute(delete(FederationNonce))
+        db.execute(delete(RemoteInstance))
+        db.commit()
+
+
+@pytest.fixture()
+def federation(monkeypatch):
+    monkeypatch.setenv("AURALITH_FEDERATION_ENABLED", "true")
+    _clear_federation_rows()
+    yield
+    _clear_federation_rows()
+
+
+def _fake_instance(monkeypatch, instance_id="remote-alpha-1", name="Otra instancia"):
+    """Stand in for the network: the discovery of a healthy remote instance."""
+
+    def fetch_identity(url):
+        return {
+            "instance_id": instance_id,
+            "base_url": url.rstrip("/"),
+            "name": name,
+            "protocol": 1,
+        }
+
+    monkeypatch.setattr(discovery, "fetch_identity", fetch_identity)
+
+
+def _pair(monkeypatch, secret, instance_id="remote-bravo"):
+    _fake_instance(monkeypatch, instance_id=instance_id)
+    login()
+    response = client.post(
+        "/api/federation/instances",
+        json={"url": "https://music.example", "secret": secret},
+    )
+    assert response.status_code == 201
+    return instance_id
+
+
+def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
+    response = client.get("/.well-known/auralith")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["protocol"] == 1
+    assert payload["federation"] is True
+    assert len(payload["instance_id"]) == 32
+    assert payload["discovery"] == "/.well-known/auralith"
+    assert "signed-requests" in payload["features"]
+    assert "secret" not in response.text.lower()
+
+
+def test_federation_is_off_until_the_owner_enables_it(monkeypatch):
+    monkeypatch.setenv("AURALITH_FEDERATION_ENABLED", "false")
+    login()
+
+    assert client.get("/api/federation").json()["enabled"] is False
+    assert client.get("/.well-known/auralith").json()["federation"] is False
+    assert client.post("/api/federation/verify").status_code == 403
+    assert (
+        client.post(
+            "/api/federation/instances", json={"url": "https://music.example"}
+        ).status_code
+        == 403
+    )
+
+
+def test_only_the_owner_can_manage_instances(federation):
+    anonymous = TestClient(app)
+
+    assert anonymous.get("/api/federation").status_code == 401
+    assert (
+        anonymous.post(
+            "/api/federation/instances", json={"url": "https://music.example"}
+        ).status_code
+        == 401
+    )
+
+
+def test_pairing_shows_the_secret_only_once(federation, monkeypatch):
+    _fake_instance(monkeypatch)
+    login()
+
+    first = client.post(
+        "/api/federation/instances", json={"url": "https://music.example"}
+    )
+    assert first.status_code == 201
+    created = first.json()
+    assert created["secret_created"] is True
+    assert created["status"] == "discovered"
+    assert len(created["secret"]) >= 32
+    assert created["instance_id"] == "remote-alpha-1"
+
+    again = client.post(
+        "/api/federation/instances", json={"url": "https://music.example"}
+    )
+    assert again.status_code == 201
+    repeat = again.json()
+    assert repeat["secret_created"] is False
+    assert "secret" not in repeat
+    assert repeat["has_secret"] is True
+
+
+def test_the_same_instance_cannot_pair_with_itself(federation, monkeypatch):
+    login()
+    own_id = client.get("/api/federation").json()["instance_id"]
+    _fake_instance(monkeypatch, instance_id=own_id)
+
+    response = client.post(
+        "/api/federation/instances", json={"url": "https://music.example"}
+    )
+
+    assert response.status_code == 400
+    assert "same instance" in response.json()["detail"]
+
+
+def test_a_paired_instance_proves_itself(federation, monkeypatch):
+    secret = "shared-secret-" + "x" * 32
+    instance_id = _pair(monkeypatch, secret)
+
+    headers = signing.signature_headers(secret, instance_id, "POST", VERIFY_PATH)
+    response = client.post(VERIFY_PATH, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["instance_id"] == client.get("/api/federation").json()[
+        "instance_id"
+    ]
+    remote = client.get("/api/federation").json()["instances"][0]
+    assert remote["status"] == "paired"
+    assert remote["last_seen_at"].endswith("+00:00")
+
+
+def test_replaying_a_signed_request_is_refused(federation, monkeypatch):
+    secret = "shared-secret-" + "y" * 32
+    instance_id = _pair(monkeypatch, secret)
+    headers = signing.signature_headers(secret, instance_id, "POST", VERIFY_PATH)
+
+    assert client.post(VERIFY_PATH, headers=headers).status_code == 200
+    replay = client.post(VERIFY_PATH, headers=headers)
+
+    assert replay.status_code == 409
+    assert "Replay" in replay.json()["detail"]
+
+
+def test_stale_and_tampered_signatures_are_refused(federation, monkeypatch):
+    secret = "shared-secret-" + "z" * 32
+    instance_id = _pair(monkeypatch, secret)
+
+    stale = signing.signature_headers(
+        secret, instance_id, "POST", VERIFY_PATH, timestamp=int(time.time()) - 3600
+    )
+    assert client.post(VERIFY_PATH, headers=stale).status_code == 401
+
+    tampered = signing.signature_headers(secret, instance_id, "POST", VERIFY_PATH)
+    tampered[signing.SIGNATURE_HEADER] = "0" * 64
+    assert client.post(VERIFY_PATH, headers=tampered).status_code == 401
+
+
+def test_an_instance_that_was_never_paired_cannot_sign_requests(federation):
+    headers = signing.signature_headers(
+        "another-secret-" + "q" * 32, "nobody-home-1", "POST", VERIFY_PATH
+    )
+
+    assert client.post(VERIFY_PATH, headers=headers).status_code == 401
+
+
+def test_removing_an_instance_forgets_it(federation, monkeypatch):
+    secret = "shared-secret-" + "w" * 32
+    instance_id = _pair(monkeypatch, secret)
+
+    removed = client.delete(f"/api/federation/instances/{instance_id}")
+
+    assert removed.status_code == 200
+    assert removed.json()["removed"] == instance_id
+    assert client.get("/api/federation").json()["instances"] == []
+    headers = signing.signature_headers(secret, instance_id, "POST", VERIFY_PATH)
+    assert client.post(VERIFY_PATH, headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://music.example",
+        "https://user:secret@music.example",
+        "https://music.example/?a=1",
+        "music.example",
+        "",
+    ],
+)
+def test_only_plain_https_urls_are_accepted(url):
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.normalize_base_url(url)
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["127.0.0.1", "10.0.0.5", "192.168.1.10", "169.254.169.254", "::1", "0.0.0.0"],
+)
+def test_private_and_reserved_addresses_are_refused(address):
+    assert discovery.is_public_address(address) is False
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.assert_public_host(address)
+
+
+def test_a_public_address_is_allowed():
+    assert discovery.is_public_address("8.8.8.8") is True
+
+
+def test_discovery_requires_federation_and_a_known_protocol():
+    valid = {"instance_id": "remote-1", "name": "Otra", "protocol": 1, "federation": True}
+    assert discovery.validate_identity(valid, "https://music.example")["name"] == "Otra"
+
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.validate_identity({**valid, "federation": False}, "https://music.example")
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.validate_identity({**valid, "protocol": 99}, "https://music.example")
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.validate_identity({**valid, "instance_id": "ab"}, "https://music.example")
+
+
+def test_the_signature_covers_method_path_and_body():
+    secret = "s" * 32
+    headers = signing.signature_headers(
+        secret, "peer", "POST", VERIFY_PATH, b'{"a":1}'
+    )
+
+    assert signing.verify_request(secret, headers, "POST", VERIFY_PATH, b'{"a":1}')
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_request(secret, headers, "GET", VERIFY_PATH, b'{"a":1}')
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_request(secret, headers, "POST", "/api/federation/other", b'{"a":1}')
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_request(secret, headers, "POST", VERIFY_PATH, b'{"a":2}')
+
+
+def test_a_timestamp_outside_the_window_is_refused():
+    secret = "s" * 32
+    now = 1_800_000_000
+
+    inside = signing.signature_headers(
+        secret, "peer", "POST", VERIFY_PATH, timestamp=now - signing.MAX_SKEW_SECONDS
+    )
+    assert signing.verify_request(secret, inside, "POST", VERIFY_PATH, now=now)
+
+    outside = signing.signature_headers(
+        secret, "peer", "POST", VERIFY_PATH, timestamp=now - signing.MAX_SKEW_SECONDS - 1
+    )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_request(secret, outside, "POST", VERIFY_PATH, now=now)
+
+
+def test_the_instance_identity_is_stable():
+    with SessionLocal() as db:
+        first = identity.instance_id(db)
+        assert identity.instance_id(db) == first
+        assert len(first) == 32
+        assert len(identity.instance_secret(db)) >= identity.MIN_SECRET_LENGTH

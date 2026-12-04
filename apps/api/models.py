@@ -200,3 +200,38 @@ class Invitation(Base):
     created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
     expires_at = Column(DateTime, nullable=False)
     used_at = Column(DateTime)
+
+
+class RemoteInstance(Base):
+    """Another Auralith instance this one is paired with (V2 federation)."""
+
+    __tablename__ = "remote_instances"
+    __table_args__ = (UniqueConstraint("instance_id", name="uq_remote_instance"),)
+    id = Column(Integer, primary_key=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    base_url = Column(String(255), nullable=False)
+    name = Column(String(120))
+    # The secret its owner and ours exchanged when pairing. It signs every
+    # request in both directions and is never returned by the API.
+    secret = Column(String(128), nullable=True)
+    # discovered: paired but has not signed a request yet; paired: proved it.
+    status = Column(String(16), nullable=False, default="discovered")
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    last_seen_at = Column(DateTime, nullable=True)
+
+
+class FederationNonce(Base):
+    """Nonces already accepted, so the same signed request cannot be replayed."""
+
+    __tablename__ = "federation_nonces"
+    __table_args__ = (
+        UniqueConstraint("instance_id", "nonce", name="uq_federation_nonce"),
+    )
+    id = Column(Integer, primary_key=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    nonce = Column(String(64), nullable=False)
+    seen_at = Column(DateTime, nullable=False, index=True)

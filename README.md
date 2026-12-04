@@ -66,7 +66,7 @@ The backend is not coupled to Supabase or to a local installation:
 - ZIP backup and SQLite restore
 - Docker Compose deployment
 
-This is the complete V1 feature set. V1.5 (local friends) and V2 (federation) are not implemented.
+This is the complete V1 feature set. V1.5 (local friends) is not implemented. V2 federation has started: instance identity, discovery, pairing and signed requests work behind `AURALITH_FEDERATION_ENABLED` (off by default), but remote friends and remote libraries are not there yet.
 
 ### Neon database and storage
 
@@ -771,6 +771,29 @@ Cada entrada solo necesita `type`; los campos que omitas se leen de las variable
 - `balance`: cada canción va **a uno solo**, el backend que menos canciones tiene. Así Neon y Supabase se reparten espacio y ancho de banda de reproducción en vez de duplicar todo. Si el elegido está lleno o caído, la subida pasa al siguiente.
 
 El propietario puede cambiar entre **Copias** y **Repartido** desde la sección *Almacenamiento* del perfil, sin tocar Render: la elección se guarda en la base (`instance_settings`), se aplica al momento y sobrevive a reinicios. `AURALITH_STORAGE_MODE` solo marca el valor inicial cuando aún no hay nada guardado.
+
+## Federación (V2, primera fase)
+
+La federación permitirá que usuarios de instancias distintas interactúen sin un servidor central. De momento está la **base**: identidad, descubrimiento, emparejamiento y peticiones firmadas. Está apagada por defecto con `AURALITH_FEDERATION_ENABLED=false`; con el flag apagado la instancia se anuncia pero no acepta nada firmado.
+
+- **Identidad**: un `instance_id` y un secreto de firma que se crean una vez y viven en `instance_settings`, así sobreviven a reinicios y despliegues. Se publica solo el id (y el nombre, `AURALITH_INSTANCE_NAME`) en `GET /.well-known/auralith`.
+- **Descubrimiento**: `POST /api/federation/instances` con `{"url": "https://otra-instancia"}` lee el `/.well-known/auralith` remoto. Solo se acepta HTTPS, sin credenciales ni query, sin seguir redirecciones y rechazando hosts que resuelvan a loopback, rangos privados, link-local (metadatos de nube) o reservados.
+- **Emparejamiento**: si no envías `secret`, la API genera uno y lo devuelve **una sola vez** con `secret_created: true`; el otro propietario lo pega en su instancia. El par queda en `discovered` hasta que la otra instancia firma su primera petición, momento en el que pasa a `paired`.
+- **Peticiones firmadas**: HMAC-SHA256 sobre `MÉTODO\nRUTA\nTIMESTAMP\nNONCE\nSHA256(cuerpo)`, con las cabeceras `X-Auralith-Instance`, `X-Auralith-Timestamp`, `X-Auralith-Nonce` y `X-Auralith-Signature`.
+- **Anti-replay**: el receptor guarda cada nonce aceptado durante el doble de la ventana de reloj (±300 s) y rechaza repetirlo; las marcas de tiempo fuera de esa ventana también se rechazan. La tabla se poda sola.
+- **Límites**: 60 peticiones firmadas por minuto y por instancia; el resto responde 429.
+- **Gestión solo para el propietario**: `GET /api/federation` (estado e instancias emparejadas), `POST /api/federation/instances` y `DELETE /api/federation/instances/{instance_id}`. El secreto nunca se devuelve después de crearse.
+
+Firmar una petición desde otra instancia:
+
+```python
+from apps.api.infrastructure.federation import signing
+
+headers = signing.signature_headers(secret, mi_instance_id, "POST", "/api/federation/verify")
+requests.post("https://otra-instancia/api/federation/verify", headers=headers)
+```
+
+Todavía **no** hay amigos remotos, playlists remotas ni acceso a bibliotecas ajenas: esta fase solo demuestra quién es cada instancia y que una petición es auténtica y reciente. Estar emparejado nunca dará acceso a una biblioteca; cada recurso tendrá que comprobar sus propios permisos.
 
 Las lecturas siempre prueban el backend que sirvió el archivo la última vez y después los demás, así que da igual dónde esté cada canción: se reproduce igual y un proveedor con la cuota agotada se salta solo.
 
