@@ -31,7 +31,9 @@ FEDERATION_MODE_KEY = "federation_mode"
 # 2 adds the signed unpair request, so a peer has to know it before a removal
 # can be propagated instead of silently leaving a one-sided pair behind.
 # 3 adds the signed remote-friendship endpoints.
-PROTOCOL_VERSION = 3
+# 4 makes an unsolicited pairing wait for the receiving owner's approval, so a
+# fake instance can no longer turn itself into a peer and churn the table.
+PROTOCOL_VERSION = 5
 
 MODE_PRIVATE = "private"
 MODE_FEDERATED = "federated"
@@ -147,6 +149,8 @@ def public_identity(db: "Session") -> dict:
                 "symmetric-pairing",
                 "signed-unpair",
                 "remote-friends",
+        "remote-playlists",
+                "approved-pairing",
             ]
             if enabled
             else []

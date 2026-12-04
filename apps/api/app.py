@@ -29,11 +29,13 @@ from apps.api.routers import (
     favorites,
     federation,
     federation_friends,
+    federation_playlists,
     friends,
     health,
     jams,
     maintenance,
     playlists,
+    remote_playlists,
     stats,
     tracks,
     users,
@@ -180,11 +182,13 @@ async def database_pool_timeout(request: Request, error: DatabaseTimeoutError):
 app.include_router(health.router)
 app.include_router(federation.router)
 app.include_router(federation_friends.router)
+app.include_router(federation_playlists.router)
 app.include_router(friends.router)
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(tracks.router)
 app.include_router(playlists.router)
+app.include_router(remote_playlists.router)
 app.include_router(jams.router)
 app.include_router(devices.router)
 app.include_router(favorites.router)

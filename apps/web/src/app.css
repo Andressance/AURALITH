@@ -3138,3 +3138,20 @@ body {
   .stat-list article { grid-template-columns: 16px 30px minmax(0, 1fr) auto; }
   .stat-list-cover { width: 30px; height: 30px; }
 }
+
+.remote-heading { margin-top: 28px; }
+.remote-readonly { font-size: 12px; color: #9aa0a6; text-transform: uppercase; letter-spacing: .06em; }
+.remote-status { margin: 8px 0 0; color: #9aa0a6; font-size: 13px; }
+.remote-card small { color: #9aa0a6; }
+.remote-detail { margin-top: 20px; padding: 16px; border-radius: 12px; background: var(--surface); display: grid; gap: 12px; }
+.remote-detail header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.remote-detail header div { display: grid; gap: 4px; }
+.remote-detail header span { color: #9aa0a6; font-size: 13px; }
+.remote-detail-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.remote-detail ol { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+.remote-detail li { display: grid; gap: 2px; }
+.remote-detail li span { color: #9aa0a6; font-size: 13px; }
+.share-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.share-form select { min-width: 220px; }
+.share-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.share-list li { display: flex; justify-content: space-between; gap: 10px; align-items: center; }

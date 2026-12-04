@@ -2,10 +2,12 @@
 
 import logging
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -16,13 +18,30 @@ from apps.api.core.playlist_import import (
     parse_playlist_csv,
 )
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
+from apps.api.infrastructure.federation import playlists as playlist_wire
+from apps.api.infrastructure.federation.friendship import (
+    RemoteDeliveryError,
+    deliver,
+)
+from apps.api.routers.friends import lookup_remote, paired_instance, split_remote_handle
 from apps.api.media import (
     delete_replaced_image,
     image_response,
     upload_profile_image,
     versioned_image_url,
 )
-from apps.api.models import HiddenTrack, Playlist, PlaylistShare, PlaylistTrack, Track, User
+from apps.api.models import (
+    HiddenTrack,
+    Playlist,
+    PlaylistShare,
+    PlaylistTrack,
+    RemoteFriendship,
+    RemoteInstance,
+    RemotePlaylistShare,
+    Track,
+    User,
+    normalize_utc,
+)
 from apps.api.serializers import track_to_dict
 
 logger = logging.getLogger(__name__)
@@ -324,6 +343,7 @@ def add_playlist_track(
     position = db.query(PlaylistTrack).filter(PlaylistTrack.playlist_id == playlist_id).count()
     db.add(PlaylistTrack(playlist_id=playlist_id, track_id=track_id, position=position))
     db.commit()
+    _refresh_remote_shares(db, playlist_id)
     return {"ok": True}
 
 @router.post("/api/playlists/{playlist_id}/tracks")
@@ -370,6 +390,7 @@ def add_playlist_tracks(
             position += 1
             added += 1
     db.commit()
+    _refresh_remote_shares(db, playlist_id)
     return {"added": added}
 
 @router.delete("/api/playlists/{playlist_id}/tracks/{track_id}")
@@ -389,6 +410,7 @@ def remove_playlist_track(
     if entry:
         db.delete(entry)
         db.commit()
+        _refresh_remote_shares(db, playlist_id)
     return {"ok": True}
 
 
@@ -619,3 +641,235 @@ def revoke_playlist_share(
     ).delete()
     db.commit()
     return {"ok": True}
+
+
+class RemotePlaylistSharePayload(BaseModel):
+    # ``usuario@instancia`` of an accepted remote friend.
+    handle: str = Field(min_length=3, max_length=255)
+
+
+def _remote_friend_choices(db: Session, user: User) -> list[dict]:
+    rows = db.scalars(
+        select(RemoteFriendship)
+        .where(
+            RemoteFriendship.user_id == user.id,
+            RemoteFriendship.status == "accepted",
+        )
+        .order_by(RemoteFriendship.remote_username)
+    ).all()
+    choices = []
+    for row in rows:
+        remote = db.scalar(
+            select(RemoteInstance).where(
+                RemoteInstance.instance_id == row.instance_id
+            )
+        )
+        choices.append(
+            {
+                "key": row.remote_key,
+                "username": row.remote_username,
+                "display_name": row.remote_display_name or row.remote_username,
+                "instance_id": row.instance_id,
+                "instance_name": (
+                    remote.name if remote and remote.name else row.instance_id
+                ),
+                "instance_url": remote.base_url if remote else None,
+            }
+        )
+    return choices
+
+
+def _remote_share_entries(db: Session, playlist_id: int) -> list[dict]:
+    rows = db.scalars(
+        select(RemotePlaylistShare)
+        .where(RemotePlaylistShare.playlist_id == playlist_id)
+        .order_by(RemotePlaylistShare.id)
+    ).all()
+    entries = []
+    for row in rows:
+        remote = db.scalar(
+            select(RemoteInstance).where(
+                RemoteInstance.instance_id == row.instance_id
+            )
+        )
+        entries.append(
+            {
+                "share_id": row.id,
+                "user": {
+                    "key": row.remote_key,
+                    "username": row.remote_username,
+                    "display_name": row.remote_display_name or row.remote_username,
+                    "instance_id": row.instance_id,
+                    "instance_name": (
+                        remote.name if remote and remote.name else row.instance_id
+                    ),
+                    "instance_url": remote.base_url if remote else None,
+                },
+                "role": row.role,
+                "updated_at": (
+                    normalize_utc(row.updated_at).isoformat()
+                    if row.updated_at
+                    else None
+                ),
+            }
+        )
+    return entries
+
+
+def _refresh_remote_shares(db: Session, playlist_id: int) -> None:
+    """Push the new snapshot to every instance this playlist is shared with."""
+    shares = db.scalars(
+        select(RemotePlaylistShare).where(
+            RemotePlaylistShare.playlist_id == playlist_id
+        )
+    ).all()
+    if not shares:
+        return
+    for share in shares:
+        remote = db.scalar(
+            select(RemoteInstance).where(
+                RemoteInstance.instance_id == share.instance_id
+            )
+        )
+        if remote is None or not remote.secret:
+            continue
+        try:
+            status, _ = playlist_wire.push(db, remote, share)
+        except RemoteDeliveryError as error:
+            logger.warning(
+                "Could not refresh remote playlist %s on %s: %s",
+                playlist_id,
+                share.instance_id,
+                error,
+            )
+            continue
+        if status == 200:
+            share.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.commit()
+
+
+@router.get("/api/playlists/{playlist_id}/remote-shares")
+def list_remote_playlist_shares(
+    playlist_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    owned_playlist(db, user, playlist_id)
+    return {
+        "shares": _remote_share_entries(db, playlist_id),
+        "remote_friends": _remote_friend_choices(db, user),
+    }
+
+
+@router.post("/api/playlists/{playlist_id}/remote-shares")
+def share_playlist_with_remote_friend(
+    playlist_id: int,
+    payload: RemotePlaylistSharePayload,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Share a playlist read-only with a friend on another instance."""
+    playlist = owned_playlist(db, user, playlist_id)
+    username, host = split_remote_handle(payload.handle)
+    if not username or not host:
+        raise HTTPException(status_code=422, detail="Use usuario@instancia")
+    remote = paired_instance(db, host)
+    found = lookup_remote(db, remote, username)
+    friend = db.scalar(
+        select(RemoteFriendship).where(
+            RemoteFriendship.user_id == user.id,
+            RemoteFriendship.instance_id == remote.instance_id,
+            RemoteFriendship.remote_key == found["key"],
+            RemoteFriendship.status == "accepted",
+        )
+    )
+    if friend is None:
+        raise HTTPException(
+            status_code=403, detail="Only remote friends can receive a playlist"
+        )
+    share = db.scalar(
+        select(RemotePlaylistShare).where(
+            RemotePlaylistShare.playlist_id == playlist.id,
+            RemotePlaylistShare.instance_id == remote.instance_id,
+            RemotePlaylistShare.remote_key == found["key"],
+        )
+    )
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if share is None:
+        share = RemotePlaylistShare(
+            playlist_id=playlist.id,
+            instance_id=remote.instance_id,
+            remote_key=found["key"],
+            remote_username=found["username"],
+            remote_display_name=found["display_name"],
+            role="viewer",
+            updated_at=now,
+        )
+        db.add(share)
+    else:
+        share.remote_username = found["username"]
+        share.remote_display_name = found["display_name"]
+        share.updated_at = now
+    db.commit()
+    db.refresh(share)
+
+    try:
+        status, _ = playlist_wire.push(db, remote, share)
+    except RemoteDeliveryError as error:
+        db.delete(share)
+        db.commit()
+        raise HTTPException(
+            status_code=502, detail=f"Could not reach that instance: {error}"
+        ) from error
+    if status != 200:
+        db.delete(share)
+        db.commit()
+        raise HTTPException(status_code=502, detail="That instance refused the playlist")
+    logger.info(
+        "Playlist %s shared with %s on %s",
+        playlist.id,
+        found["username"],
+        remote.instance_id,
+    )
+    return {
+        "shares": _remote_share_entries(db, playlist.id),
+        "remote_friends": _remote_friend_choices(db, user),
+        "result": "shared",
+    }
+
+
+@router.delete("/api/playlists/{playlist_id}/remote-shares/{share_id}")
+def revoke_remote_playlist_share(
+    playlist_id: int,
+    share_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Stop sharing with that account; the remote reference disappears."""
+    playlist = owned_playlist(db, user, playlist_id)
+    share = db.get(RemotePlaylistShare, share_id)
+    if share is None or share.playlist_id != playlist.id:
+        raise HTTPException(status_code=404, detail="Remote share not found")
+    remote = db.scalar(
+        select(RemoteInstance).where(
+            RemoteInstance.instance_id == share.instance_id
+        )
+    )
+    if remote is not None and remote.secret:
+        try:
+            deliver(
+                db,
+                remote,
+                playlist_wire.REVOKE_PATH,
+                {"to_key": share.remote_key, "playlist_id": playlist.id},
+            )
+        except RemoteDeliveryError as error:
+            logger.warning(
+                "Could not revoke remote playlist %s on %s: %s",
+                playlist.id,
+                share.instance_id,
+                error,
+            )
+    db.delete(share)
+    db.commit()
+    return {"shares": _remote_share_entries(db, playlist.id)}

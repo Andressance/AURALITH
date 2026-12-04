@@ -17,7 +17,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from apps.api.core.security import SlidingWindowRateLimiter, get_client_ip
@@ -26,6 +26,7 @@ from apps.api.infrastructure.federation import client, discovery, identity, sign
 from apps.api.instance_settings import set_setting
 from apps.api.models import (
     FederationNonce,
+    PairingRequest,
     RemoteFriendship,
     RemoteInstance,
     User,
@@ -52,6 +53,11 @@ PAIR_WINDOW_SECONDS = 60
 # see _make_room. It can be lowered on a small instance.
 DEFAULT_MAX_INSTANCES = 100
 MAX_INSTANCES_ENV = "AURALITH_FEDERATION_MAX_INSTANCES"
+# Requests that wait for the owner are not peers and have their own queue.
+DEFAULT_MAX_PENDING = 100
+DEFAULT_MAX_PENDING_PER_ADDRESS = 10
+MAX_PENDING_ENV = "AURALITH_FEDERATION_MAX_PENDING"
+MAX_PENDING_PER_ADDRESS_ENV = "AURALITH_FEDERATION_MAX_PENDING_PER_ADDRESS"
 PAIR_PATH = "/api/federation/pair"
 UNPAIR_PATH = "/api/federation/unpair"
 VERIFY_PATH = "/api/federation/verify"
@@ -122,6 +128,12 @@ def _status(db: Session) -> dict:
         "name": identity.instance_name(),
         "discovery": discovery.WELL_KNOWN_PATH,
         "instances": [_serialize(remote) for remote in remotes],
+        "requests": [
+            _serialize_request(pending)
+            for pending in db.scalars(
+                select(PairingRequest).order_by(PairingRequest.id)
+            ).all()
+        ],
     }
 
 
@@ -147,50 +159,106 @@ def _instance_limit() -> int:
     return max(2, value)
 
 
-def _make_room(db: Session) -> int:
-    """Keep the paired-instance table bounded without ever refusing a newcomer.
+def _pending_limits() -> tuple[int, int]:
+    """(per address, total) requests that may wait for the owner."""
+    try:
+        total = int(os.getenv(MAX_PENDING_ENV, str(DEFAULT_MAX_PENDING)))
+    except ValueError:
+        total = DEFAULT_MAX_PENDING
+    try:
+        per_address = int(
+            os.getenv(MAX_PENDING_PER_ADDRESS_ENV, str(DEFAULT_MAX_PENDING_PER_ADDRESS))
+        )
+    except ValueError:
+        per_address = DEFAULT_MAX_PENDING_PER_ADDRESS
+    return max(1, per_address), max(1, total)
 
-    ``/pair`` is unauthenticated, so a stranger could otherwise occupy the last
-    slots and lock every legitimate pairing out. At the ceiling the least recently
-    seen peer is forgotten instead: a flood can churn rows, but it can never deny
-    a real instance its place. Rows that never proved themselves go first, then
-    the peers that have not signed a request in the longest time.
+
+def _serialize_request(pending: PairingRequest) -> dict:
+    return {
+        "instance_id": pending.instance_id,
+        "base_url": pending.base_url,
+        "name": pending.name,
+        "requested_at": (
+            normalize_utc(pending.created_at).isoformat()
+            if pending.created_at
+            else None
+        ),
+    }
+
+
+def _store_pairing_request(
+    db: Session, found: dict, payload: "PairPayload", address: str
+) -> None:
+    """Queue an unknown instance for the owner instead of making it a peer.
+
+    This is the churn defence: a fake instance can only add or replace its own
+    requests, never a peer, so it cannot evict a legitimate pairing. A single
+    source replaces only its own oldest request even when the queue is full.
     """
-    limit = _instance_limit()
-    total = db.scalar(select(func.count()).select_from(RemoteInstance)) or 0
-    if total < limit:
-        return 0
-    excess = total - limit + 1
-    stale = db.scalars(
-        select(RemoteInstance)
-        .order_by(
-            case((RemoteInstance.status == "paired", 1), else_=0),
-            RemoteInstance.last_seen_at.asc().nullsfirst(),
-            RemoteInstance.created_at.asc(),
-            RemoteInstance.id.asc(),
+    existing = db.scalar(
+        select(PairingRequest).where(
+            PairingRequest.instance_id == found["instance_id"]
         )
-        .limit(excess)
-    ).all()
-    for row in stale:
-        db.delete(row)
-        db.execute(
-            delete(FederationNonce).where(
-                FederationNonce.instance_id == row.instance_id
-            )
-        )
-        db.execute(
-            delete(RemoteFriendship).where(
-                RemoteFriendship.instance_id == row.instance_id
-            )
-        )
-    if stale:
+    )
+    if existing is not None:
+        existing.base_url = found["base_url"]
+        existing.name = found["name"]
+        existing.secret = payload.secret
+        existing.source_address = address
         db.commit()
-        logger.info(
-            "Federation table at its %s-instance ceiling; forgot %s least recently seen instance(s)",
-            limit,
-            len(stale),
+        return
+
+    per_address, total = _pending_limits()
+    own = db.scalars(
+        select(PairingRequest)
+        .where(PairingRequest.source_address == address)
+        .order_by(PairingRequest.created_at, PairingRequest.id)
+    ).all()
+    if len(own) >= per_address:
+        db.delete(own[0])
+        db.commit()
+
+    current = db.scalar(select(func.count()).select_from(PairingRequest)) or 0
+    if current >= total:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many pairing requests are waiting for approval",
         )
-    return len(stale)
+    db.add(
+        PairingRequest(
+            instance_id=found["instance_id"],
+            base_url=found["base_url"],
+            name=found["name"],
+            secret=payload.secret,
+            source_address=address,
+        )
+    )
+    db.commit()
+
+
+def _confirm_peer(db: Session, remote: RemoteInstance) -> tuple[bool, str]:
+    """Prove this instance to a peer with a signed request and record the answer."""
+    if not remote.secret:
+        return False, "No shared secret"
+    try:
+        status, body = client.post_signed(
+            remote.base_url,
+            VERIFY_PATH,
+            {},
+            remote.secret,
+            identity.instance_id(db),
+        )
+    except client.FederationClientError as error:
+        return False, str(error)
+    if status != 200:
+        return False, str(
+            body.get("detail") or f"The other instance answered HTTP {status}"
+        )
+    remote.status = "paired"
+    remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.commit()
+    return True, ""
 
 
 def _pair_symmetric(db: Session, remote: RemoteInstance, request: Request) -> dict:
@@ -231,6 +299,15 @@ def _pair_symmetric(db: Session, remote: RemoteInstance, request: Request) -> di
             "mode": "manual",
             "paired": False,
             "detail": f"The other instance did not answer: {error}",
+        }
+    if status == 201 and body.get("status") == "pending":
+        # The peer stored the secret with the request, so there is nothing to
+        # paste; the pairing only waits for its owner.
+        return {
+            "mode": "symmetric",
+            "paired": False,
+            "pending": True,
+            "detail": "Waiting for the other instance's owner to accept the pairing",
         }
     if status != 201 or not body.get("verified"):
         return {
@@ -369,7 +446,12 @@ def add_instance(
     }
     # A secret is only shown when the owner still has to paste it somewhere: with
     # a symmetric pairing both sides already stored it.
-    manual_secret = bool(created_secret and not (pairing and pairing.get("paired")))
+    manual_secret = bool(
+        created_secret
+        and not (
+            pairing and (pairing.get("paired") or pairing.get("pending"))
+        )
+    )
     body["secret_created"] = manual_secret
     if manual_secret:
         body["secret"] = created_secret
@@ -455,44 +537,116 @@ def pair_from_peer(
 
     remote = _find(db, payload.instance_id)
     if remote is None:
-        # Never refuse a newcomer for lack of room: otherwise a stranger could fill
-        # the last slots and block every legitimate pairing.
-        _make_room(db)
-        remote = RemoteInstance(instance_id=found["instance_id"], base_url=found["base_url"])
-        db.add(remote)
+        # Nothing becomes a peer here: the owner decides. A fake instance can only
+        # add a request to the queue, never a peer, so churn cannot evict anyone.
+        _store_pairing_request(db, found, payload, get_client_ip(request))
+        logger.info(
+            "Pairing request from %s (%s) waiting for the owner",
+            found["instance_id"],
+            found["base_url"],
+        )
+        return {
+            "instance_id": found["instance_id"],
+            "status": "pending",
+            "verified": False,
+            "detail": "Waiting for this instance's owner to accept the pairing",
+        }
+
+    # The owner here already added that instance by URL, so this completes it.
     remote.base_url = found["base_url"]
     remote.name = found["name"] or payload.name
     remote.secret = payload.secret
     remote.status = "discovered"
     db.commit()
     db.refresh(remote)
-
-    # Prove this instance back with a signed request: the initiator finishes its
-    # side when that call arrives, so the pair is symmetric with no paste.
-    verified = False
-    detail = ""
-    try:
-        status, body = client.post_signed(
-            found["base_url"], VERIFY_PATH, {}, payload.secret, own_id
-        )
-    except client.FederationClientError as error:
-        detail = f"The initiating instance did not answer: {error}"
-    else:
-        if status == 200:
-            remote.status = "paired"
-            remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            db.commit()
-            verified = True
-        else:
-            detail = str(body.get("detail") or f"The initiating instance answered HTTP {status}")
-
-    logger.info("Accepted pairing from %s (verified: %s)", remote.instance_id, verified)
+    verified, detail = _confirm_peer(db, remote)
+    logger.info("Confirmed pairing with %s (verified: %s)", remote.instance_id, verified)
     return {
         "instance_id": remote.instance_id,
         "status": remote.status,
         "verified": verified,
         "detail": detail or None,
     }
+
+
+@router.get("/api/federation/requests")
+def pairing_requests(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Instances waiting for this owner to accept or reject them."""
+    require_owner(user)
+    rows = db.scalars(select(PairingRequest).order_by(PairingRequest.id)).all()
+    return {"requests": [_serialize_request(row) for row in rows]}
+
+
+@router.post("/api/federation/requests/{instance_id}/accept")
+def accept_pairing_request(
+    instance_id: str,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Turn a waiting request into a peer; only the owner can do this."""
+    require_owner(user)
+    _require_enabled(db)
+    pending = db.scalar(
+        select(PairingRequest).where(PairingRequest.instance_id == instance_id)
+    )
+    if pending is None:
+        raise HTTPException(status_code=404, detail="Pairing request not found")
+    limit = _instance_limit()
+    total = db.scalar(select(func.count()).select_from(RemoteInstance)) or 0
+    if total >= limit:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Remove one of the {limit} paired instances first",
+        )
+    remote = _find(db, instance_id)
+    if remote is None:
+        remote = RemoteInstance(
+            instance_id=pending.instance_id, base_url=pending.base_url
+        )
+        db.add(remote)
+    remote.base_url = pending.base_url
+    remote.name = pending.name or remote.name
+    remote.secret = pending.secret
+    remote.status = "discovered"
+    db.delete(pending)
+    db.commit()
+    verified, detail = _confirm_peer(db, remote)
+    logger.info("Owner accepted pairing with %s (verified: %s)", instance_id, verified)
+    body = _serialize(remote)
+    body.update({"verified": verified, "detail": detail or None})
+    return body
+
+
+@router.delete("/api/federation/requests/{instance_id}")
+def reject_pairing_request(
+    instance_id: str,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Discard a waiting request and tell the requester to forget this instance."""
+    require_owner(user)
+    pending = db.scalar(
+        select(PairingRequest).where(PairingRequest.instance_id == instance_id)
+    )
+    if pending is None:
+        raise HTTPException(status_code=404, detail="Pairing request not found")
+    try:
+        client.post_signed(
+            pending.base_url,
+            UNPAIR_PATH,
+            {},
+            pending.secret,
+            identity.instance_id(db),
+        )
+    except client.FederationClientError:
+        logger.warning("Could not tell %s the pairing was rejected", instance_id)
+    db.delete(pending)
+    db.commit()
+    logger.info("Owner rejected pairing with %s", instance_id)
+    return {"rejected": instance_id}
 
 
 async def authenticated_sender(

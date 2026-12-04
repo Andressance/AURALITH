@@ -253,6 +253,30 @@ class RemoteInstance(Base):
     last_seen_at = Column(DateTime, nullable=True)
 
 
+class PairingRequest(Base):
+    """An instance waiting for this owner to accept the pairing.
+
+    Kept apart from ``remote_instances`` on purpose: until the owner accepts, the
+    requester is not a peer, cannot sign requests and cannot displace anyone. A
+    flood of fake instances can only churn this queue, never the peer table.
+    """
+
+    __tablename__ = "pairing_requests"
+    __table_args__ = (UniqueConstraint("instance_id", name="uq_pairing_request"),)
+    id = Column(Integer, primary_key=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    base_url = Column(String(255), nullable=False)
+    name = Column(String(120))
+    secret = Column(String(128), nullable=False)
+    # The address that asked, so one source replaces only its own requests.
+    source_address = Column(String(45), nullable=False, index=True)
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class RemoteFriendship(Base):
     """A friendship or request with an account on another paired instance.
 
@@ -281,6 +305,79 @@ class RemoteFriendship(Base):
         default=lambda: datetime.now(timezone.utc),
     )
     responded_at = Column(DateTime, nullable=True)
+
+
+class RemotePlaylistShare(Base):
+    """A playlist this account shared, read-only, with a remote friend."""
+
+    __tablename__ = "remote_playlist_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "playlist_id",
+            "instance_id",
+            "remote_key",
+            name="uq_remote_playlist_share",
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    playlist_id = Column(Integer, ForeignKey("playlists.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    remote_key = Column(String(32), nullable=False, index=True)
+    remote_username = Column(String(64), nullable=False)
+    remote_display_name = Column(String(120))
+    role = Column(String(16), nullable=False, default="viewer")
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+class SharedRemotePlaylist(Base):
+    """Metadata of a playlist another instance shared with this account.
+
+    A reference, never a copy of the audio: this side stores the title, the owner
+    and the ordered track metadata, and playback will ask the source instance for
+    authorization when remote audio exists. Only an accepted remote friend can
+    create one of these rows.
+    """
+
+    __tablename__ = "shared_remote_playlists"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "instance_id",
+            "remote_playlist_id",
+            name="uq_shared_remote_playlist",
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    remote_playlist_id = Column(Integer, nullable=False)
+    share_id = Column(Integer, nullable=True)
+    owner_key = Column(String(32), nullable=False)
+    owner_username = Column(String(64), nullable=False)
+    owner_display_name = Column(String(120))
+    name = Column(String(255), nullable=False)
+    track_count = Column(Integer, nullable=False, default=0)
+    tracks = Column(Text, nullable=False, default="[]")
+    role = Column(String(16), nullable=False, default="viewer")
+    updated_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
 
 class FederationNonce(Base):

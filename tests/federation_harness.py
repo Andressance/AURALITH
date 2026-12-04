@@ -274,6 +274,11 @@ class Cluster:
                 # Every test talks from 127.0.0.1, so the production ceiling of 10
                 # pairing requests per minute would be shared by the whole module.
                 "AURALITH_FEDERATION_PAIR_LIMIT_PER_MINUTE": "1000",
+                # The abuse test churns fake requests from the same loopback
+                # address as the real instances; keep the queue from replacing the
+                # legitimate request while the test floods it.
+                "AURALITH_FEDERATION_MAX_PENDING": "200",
+                "AURALITH_FEDERATION_MAX_PENDING_PER_ADDRESS": "200",
                 "AURALITH_PUBLIC_URL": base_url,
                 "AURALITH_INSTANCE_NAME": f"Auralith {name}",
                 "AURALITH_MEDIA_SECRET": secrets.token_urlsafe(48),
@@ -355,6 +360,13 @@ class Cluster:
                         break
                     instance.delete(
                         f"/api/federation/instances/{peers[0]['instance_id']}"
+                    )
+                for _ in range(200):
+                    pending = instance.get("/api/federation/requests").json()["requests"]
+                    if not pending:
+                        break
+                    instance.delete(
+                        f"/api/federation/requests/{pending[0]['instance_id']}"
                     )
             except (httpx.HTTPError, KeyError, ValueError):
                 # A test that stopped an instance on purpose: nothing to clean.

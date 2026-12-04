@@ -30,6 +30,8 @@
   export let onChangeFederationMode = () => {};
   export let onAddFederationInstance = () => {};
   export let onRemoveFederationInstance = () => {};
+  export let onAcceptFederationRequest = () => {};
+  export let onRejectFederationRequest = () => {};
   export let friends = null;
   export let friendsBusy = false;
   export let friendsStatus = "";
@@ -214,6 +216,21 @@
               >Quitar</button>
             </div>
           {/each}
+          {#if federationSettings.requests?.length}
+            <p class="friends-label">Solicitudes de emparejamiento</p>
+            {#each federationSettings.requests as request (request.instance_id)}
+              <div class="federation-instance">
+                <div>
+                  <strong>{request.name || request.instance_id}</strong>
+                  <span>{request.base_url} · esperando tu respuesta</span>
+                </div>
+                <div class="friends-actions">
+                  <button type="button" onclick={() => onAcceptFederationRequest(request.instance_id)} disabled={federationBusy}>Aceptar</button>
+                  <button type="button" onclick={() => onRejectFederationRequest(request.instance_id)} disabled={federationBusy}>Rechazar</button>
+                </div>
+              </div>
+            {/each}
+          {/if}
           <form
             class="federation-form"
             onsubmit={(event) => {

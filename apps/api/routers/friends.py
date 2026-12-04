@@ -320,7 +320,7 @@ def unblock_account(
     return _overview(db, user)
 
 
-def _split_remote_handle(raw: str) -> tuple[str, str | None]:
+def split_remote_handle(raw: str) -> tuple[str, str | None]:
     text = re.sub(r"[\x00-\x1f\x7f]", "", raw).strip()
     if text.startswith("@"):
         text = text[1:]
@@ -330,7 +330,7 @@ def _split_remote_handle(raw: str) -> tuple[str, str | None]:
     return username.strip(), host.strip() or None
 
 
-def _paired_instance(db: Session, host: str) -> RemoteInstance:
+def paired_instance(db: Session, host: str) -> RemoteInstance:
     """The paired instance a handle points at, refusing an ambiguous host."""
     target = host.strip().rstrip("/")
     normalized = target if "://" in target else f"https://{target}"
@@ -363,7 +363,7 @@ def _paired_instance(db: Session, host: str) -> RemoteInstance:
     return remote
 
 
-def _lookup_remote(db: Session, remote: RemoteInstance, username: str) -> dict:
+def lookup_remote(db: Session, remote: RemoteInstance, username: str) -> dict:
     try:
         status, body = friendship.deliver(
             db, remote, friendship.LOOKUP_PATH, {"username": username}
@@ -433,11 +433,11 @@ def send_remote_friend_request(
     user: Annotated[User, Depends(current_user)],
 ):
     """Ask an account on a paired instance, by ``usuario@instancia``."""
-    username, host = _split_remote_handle(payload.handle)
+    username, host = split_remote_handle(payload.handle)
     if not username or not host:
         raise HTTPException(status_code=422, detail="Use usuario@instancia")
-    remote = _paired_instance(db, host)
-    found = _lookup_remote(db, remote, username)
+    remote = paired_instance(db, host)
+    found = lookup_remote(db, remote, username)
     row = _remote_row(db, user.id, remote.instance_id, found["key"])
     if row is not None:
         if row.status in BLOCKED_STATUSES:

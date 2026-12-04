@@ -8,9 +8,10 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Fixed
 
-- Pairing no longer refuses a newcomer when the instance table is at its ceiling: the
-  least recently seen peer is forgotten instead (unverified rows first), so a stranger
-  cannot fill the last places and lock legitimate pairings out.
+- An unsolicited pairing no longer becomes a peer on its own: it waits for the
+  instance owner's approval, so a fake instance can only churn the request queue and
+  can neither fill the peer table nor evict a legitimate pairing. Accepting is the only
+  way to add a peer, and a full table is resolved by removing one, never by churn.
 - A database created before Alembic kept the columns it started with, so a deploy that
   had to run on the Supabase standby died with `column users.display_name does not
   exist`: a new migration now adds the tables and columns the models have and the
@@ -23,6 +24,17 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Read-only remote playlists: an owner shares a playlist with an accepted remote friend
+  and the other instance stores a reference with the title, owner, instance and ordered
+  track metadata. No audio, storage path or numeric account id crosses the wire. The
+  source pushes a fresh snapshot when tracks are added or removed, the receiver can ask
+  for a refresh, and revoking the share (or the source answering 404) removes the
+  reference instead of leaving stale access. Installing a reference requires an accepted
+  remote friendship, so a paired but unrelated instance is refused with 403.
+- Federation protocol version 5, which announces the remote-playlist endpoints as
+  `remote-playlists`.
+- Federation protocol version 4: an unsolicited pairing waits for the receiving
+  owner's approval, announced as `approved-pairing`.
 - Pairing is symmetric: adding an instance by URL stores both sides in one step. The
   initiator generates the secret and sends it with a proof, the receiver checks that
   URL against its own discovery document and refuses a claimed id that does not match,

@@ -306,7 +306,7 @@
     profileUsername = profile.username;
     authenticated = true;
     await loadFriends();
-    await Promise.all([loadTracks(), loadPlaylists(), loadFavorites()]);
+    await Promise.all([loadTracks(), loadPlaylists(), loadFavorites(), loadRemotePlaylists()]);
     if (profile.role === "owner") {
       await loadOwnerUsers();
       await loadStorageSettings();
@@ -402,7 +402,9 @@
       if (federationSecret) {
         federationStatus = "Emparejamiento creado. Copia el secreto ahora: no se vuelve a mostrar.";
       } else if (instance.pairing?.paired) {
-        federationStatus = "Emparejadas en un paso: el secreto ya está en las dos instancias.";
+        federationStatus = "Emparejadas: las dos instancias ya se reconocen.";
+      } else if (instance.pairing?.pending) {
+        federationStatus = "Solicitud enviada. La otra instancia tiene que aceptarla desde su perfil.";
       } else {
         federationStatus = "Instancia actualizada. El emparejamiento automático no se completó.";
       }
@@ -412,6 +414,36 @@
       federationBusy = false;
     }
   }
+
+  async function answerFederationRequest(instanceId, accept) {
+    if (federationBusy || !instanceId) return;
+    federationBusy = true;
+    federationStatus = "";
+    try {
+      if (accept) {
+        const instance = await api(
+          `/api/federation/requests/${encodeURIComponent(instanceId)}/accept`,
+          { method: "POST" }
+        );
+        federationStatus = instance.verified
+          ? "Emparejamiento aceptado: las dos instancias ya pueden hablar."
+          : "Emparejamiento guardado, pero la otra instancia no respondió todavía.";
+      } else {
+        await api(`/api/federation/requests/${encodeURIComponent(instanceId)}`, {
+          method: "DELETE"
+        });
+        federationStatus = "Solicitud de emparejamiento rechazada.";
+      }
+      federationSettings = await api("/api/federation");
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
+
+  const acceptFederationRequest = (id) => answerFederationRequest(id, true);
+  const rejectFederationRequest = (id) => answerFederationRequest(id, false);
 
   async function removeFederationInstance(instanceId) {
     if (federationBusy || !instanceId) return;
@@ -519,8 +551,72 @@
     visibleTracks = tracks;
   }
 
+  let remotePlaylists = [];
+  let remotePlaylistDetail = null;
+  let remotePlaylistsStatus = "";
+
   async function loadPlaylists() {
     playlists = await api("/api/playlists");
+  }
+
+  async function loadRemotePlaylists() {
+    try {
+      remotePlaylists = await api("/api/remote-playlists");
+    } catch (cause) {
+      remotePlaylists = [];
+      remotePlaylistsStatus = cause.message;
+    }
+  }
+
+  async function openRemotePlaylist(playlist) {
+    remotePlaylistsStatus = "";
+    try {
+      remotePlaylistDetail = await api(`/api/remote-playlists/${playlist.id}`);
+    } catch (cause) {
+      remotePlaylistsStatus = cause.message;
+    }
+  }
+
+  async function refreshRemotePlaylist(playlist) {
+    remotePlaylistsStatus = "";
+    try {
+      remotePlaylistDetail = await api(`/api/remote-playlists/${playlist.id}/refresh`, {
+        method: "POST",
+      });
+      await loadRemotePlaylists();
+    } catch (cause) {
+      remotePlaylistsStatus = cause.message;
+      remotePlaylistDetail = null;
+      await loadRemotePlaylists();
+    }
+  }
+
+  async function loadRemoteShares(playlist) {
+    return api(`/api/playlists/${playlist.id}/remote-shares`);
+  }
+
+  async function sharePlaylistWithRemote(playlist, handle) {
+    return api(`/api/playlists/${playlist.id}/remote-shares`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ handle }),
+    });
+  }
+
+  async function revokeRemotePlaylistShare(playlist, shareId) {
+    return api(`/api/playlists/${playlist.id}/remote-shares/${shareId}`, {
+      method: "DELETE",
+    });
+  }
+
+  async function forgetRemotePlaylist(playlist) {
+    try {
+      await api(`/api/remote-playlists/${playlist.id}`, { method: "DELETE" });
+      remotePlaylistDetail = null;
+      await loadRemotePlaylists();
+    } catch (cause) {
+      remotePlaylistsStatus = cause.message;
+    }
   }
 
   async function loadFavorites() {
@@ -1929,6 +2025,8 @@
           onChangeFederationMode={changeFederationMode}
           onAddFederationInstance={addFederationInstance}
           onRemoveFederationInstance={removeFederationInstance}
+          onAcceptFederationRequest={acceptFederationRequest}
+          onRejectFederationRequest={rejectFederationRequest}
           {friends}
           {friendsBusy}
           {friendsStatus}
@@ -1971,6 +2069,15 @@
           onSelectPlaylist={selectPlaylist}
           onToggleLibrary={togglePlaylistLibrary}
           onPlayPlaylist={playPlaylist}
+          {remotePlaylists}
+          {remotePlaylistDetail}
+          {remotePlaylistsStatus}
+          onOpenRemotePlaylist={openRemotePlaylist}
+          onRefreshRemotePlaylist={refreshRemotePlaylist}
+          onForgetRemotePlaylist={forgetRemotePlaylist}
+          onLoadRemoteShares={loadRemoteShares}
+          onShareRemote={sharePlaylistWithRemote}
+          onRevokeRemoteShare={revokeRemotePlaylistShare}
         />
       {/if}
       {#if uploadQueue.length}
