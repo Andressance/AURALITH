@@ -14,6 +14,7 @@ from mutagen import File as MutagenFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from apps.api.core.audio_validation import validate_audio
 from apps.api.core.playlist_import import normalize_isrc
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
 from apps.api.media import (
@@ -52,13 +53,10 @@ async def upload_track(
     content = await file.read(100 * 1024 * 1024 + 1)
     if len(content) > 100 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File exceeds 100 MB")
-    if suffix == ".flac" and not content.startswith(b"fLaC"):
-        raise HTTPException(status_code=400, detail="Invalid FLAC file")
-    if suffix == ".mp3":
-        has_id3 = content.startswith(b"ID3")
-        frame_sync = len(content) >= 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0
-        if not (has_id3 or frame_sync):
-            raise HTTPException(status_code=400, detail="Invalid MP3 file")
+    try:
+        validate_audio(suffix, content)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     digest = hashlib.sha256(content).hexdigest()
     existing = db.scalar(select(Track).where(Track.sha256 == digest))
     if existing:
@@ -80,8 +78,9 @@ async def upload_track(
             detail="Unable to store uploaded audio",
         ) from error
     try:
-        with storage.open(stored_key) as source:
-            audio_bytes = source.read()
+        # Parse the bytes that were validated, not a second copy read back
+        # from storage: nothing unvalidated is ever parsed here.
+        audio_bytes = content
         # Mutagen needs a named file here (BytesIO returns no easy tags), and Windows cannot
         # reopen a NamedTemporaryFile while it is still open, so write, close, then parse.
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as probe:
@@ -90,8 +89,20 @@ async def upload_track(
             # "is not None": a file without ID3 tags is falsy in mutagen but still has a duration.
             tags = MutagenFile(probe.name, easy=True)
             info = tags.info if tags is not None else None
-            duration = int(getattr(info, "length", 0) or 0)
-            metadata = tags.tags if tags is not None and tags.tags else {}
+            # Zero trust: an ID3 header followed by arbitrary bytes parses as nothing,
+            # and such a file must not become a zero-duration track in the library.
+            # A FLAC named .mp3 (or the reverse) is refused too, so the stored
+            # Content-Type always describes the audio that is actually inside.
+            if tags is None or info is None:
+                raise ValueError("Invalid or unreadable audio file")
+            expected = {".mp3": {"EasyMP3", "MP3"}, ".flac": {"EasyFLAC", "FLAC"}}[suffix]
+            if type(tags).__name__ not in expected:
+                raise ValueError("Invalid or unreadable audio file")
+            length = float(getattr(info, "length", 0) or 0)
+            if length <= 0:
+                raise ValueError("Invalid or unreadable audio file")
+            duration = int(length)
+            metadata = tags.tags if tags.tags else {}
             cover = None
             raw_tags = MutagenFile(probe.name)
             if raw_tags is not None:

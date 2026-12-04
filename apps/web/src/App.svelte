@@ -168,6 +168,11 @@
   let storageSettings = null;
   let storageBusy = false;
   let storageStatus = "";
+  let federationSettings = null;
+  let federationBusy = false;
+  let federationStatus = "";
+  let federationSecret = "";
+  let federationUrl = "";
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -300,6 +305,7 @@
     if (profile.role === "owner") {
       await loadOwnerUsers();
       await loadStorageSettings();
+      await loadFederationSettings();
     }
     if (activeView === "wrapped") await loadWrapped(wrappedYear);
     if (activeView === "stats") await loadStats(statsPeriod);
@@ -339,6 +345,78 @@
       storageStatus = cause.message;
     } finally {
       storageBusy = false;
+    }
+  }
+
+  async function loadFederationSettings() {
+    try {
+      federationSettings = await api("/api/federation");
+    } catch {
+      // An instance without the federation tables hides the section.
+      federationSettings = null;
+    }
+  }
+
+  async function changeFederationMode(mode) {
+    if (federationBusy || !federationSettings || federationSettings.mode === mode) return;
+    federationBusy = true;
+    federationStatus = "";
+    federationSecret = "";
+    try {
+      federationSettings = await api("/api/federation/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode })
+      });
+      federationStatus =
+        mode === "federated"
+          ? "Guardado: la instancia ya se anuncia y acepta peticiones firmadas."
+          : "Guardado: la instancia es privada y no responde a nadie. Las instancias emparejadas quedan guardadas.";
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
+
+  async function addFederationInstance() {
+    const url = federationUrl.trim();
+    if (federationBusy || !url) return;
+    federationBusy = true;
+    federationStatus = "";
+    federationSecret = "";
+    try {
+      const instance = await api("/api/federation/instances", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url })
+      });
+      federationUrl = "";
+      federationSecret = instance.secret || "";
+      federationSettings = await api("/api/federation");
+      federationStatus = federationSecret
+        ? "Emparejamiento creado. Copia el secreto ahora: no se vuelve a mostrar."
+        : "Instancia actualizada.";
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
+
+  async function removeFederationInstance(instanceId) {
+    if (federationBusy || !instanceId) return;
+    federationBusy = true;
+    federationStatus = "";
+    federationSecret = "";
+    try {
+      await api(`/api/federation/instances/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
+      federationSettings = await api("/api/federation");
+      federationStatus = "Instancia eliminada.";
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
     }
   }
 
@@ -1734,6 +1812,14 @@
           {storageBusy}
           {storageStatus}
           onChangeStorageMode={changeStorageMode}
+          {federationSettings}
+          {federationBusy}
+          {federationStatus}
+          {federationSecret}
+          bind:federationUrl
+          onChangeFederationMode={changeFederationMode}
+          onAddFederationInstance={addFederationInstance}
+          onRemoveFederationInstance={removeFederationInstance}
           onDownloadBackup={downloadBackup}
           onRestoreBackup={restoreBackup}
           onExportHistory={exportListeningHistory}

@@ -38,7 +38,7 @@ from fastapi.testclient import TestClient
 
 from apps.api.app import app
 from apps.api.infrastructure.federation import discovery, identity, signing
-from apps.api.models import FederationNonce, RemoteInstance
+from apps.api.models import FederationNonce, InstanceSetting, RemoteInstance
 from apps.api.runtime import SessionLocal
 
 client = TestClient(app)
@@ -58,6 +58,12 @@ def _clear_federation_rows():
     with SessionLocal() as db:
         db.execute(delete(FederationNonce))
         db.execute(delete(RemoteInstance))
+        # Drop the owner's stored choice too, so each test starts from the env.
+        db.execute(
+            delete(InstanceSetting).where(
+                InstanceSetting.key == identity.FEDERATION_MODE_KEY
+            )
+        )
         db.commit()
 
 
@@ -109,10 +115,12 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
 
 def test_federation_is_off_until_the_owner_enables_it(monkeypatch):
     monkeypatch.setenv("AURALITH_FEDERATION_ENABLED", "false")
+    _clear_federation_rows()
     login()
 
     assert client.get("/api/federation").json()["enabled"] is False
-    assert client.get("/.well-known/auralith").json()["federation"] is False
+    # A private instance does not even answer discovery.
+    assert client.get("/.well-known/auralith").status_code == 404
     assert client.post("/api/federation/verify").status_code == 403
     assert (
         client.post(
@@ -131,6 +139,52 @@ def test_only_the_owner_can_manage_instances(federation):
             "/api/federation/instances", json={"url": "https://music.example"}
         ).status_code
         == 401
+    )
+    assert (
+        anonymous.post(
+            "/api/federation/settings", json={"mode": "federated"}
+        ).status_code
+        == 401
+    )
+
+
+def test_the_owner_makes_the_instance_private_or_federated(monkeypatch):
+    monkeypatch.setenv("AURALITH_FEDERATION_ENABLED", "false")
+    _clear_federation_rows()
+    login()
+
+    assert client.get("/api/federation").json()["mode"] == "private"
+    assert client.get("/.well-known/auralith").status_code == 404
+    assert client.post("/api/federation/verify").status_code == 403
+
+    switched = client.post("/api/federation/settings", json={"mode": "federated"})
+    assert switched.status_code == 200
+    assert switched.json()["mode"] == "federated"
+    assert client.get("/.well-known/auralith").status_code == 200
+
+    back = client.post("/api/federation/settings", json={"mode": "private"})
+    assert back.status_code == 200
+    assert client.get("/api/federation").json()["mode"] == "private"
+    # A private instance stops answering discovery entirely.
+    assert client.get("/.well-known/auralith").status_code == 404
+
+
+def test_the_stored_choice_beats_the_environment(federation):
+    # The fixture enables federation through AURALITH_FEDERATION_ENABLED.
+    login()
+    assert client.get("/.well-known/auralith").status_code == 200
+
+    client.post("/api/federation/settings", json={"mode": "private"})
+
+    assert client.get("/.well-known/auralith").status_code == 404
+
+
+def test_an_unknown_mode_is_refused(federation):
+    login()
+
+    assert (
+        client.post("/api/federation/settings", json={"mode": "open"}).status_code
+        == 422
     )
 
 

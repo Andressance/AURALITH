@@ -20,6 +20,15 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- The owner chooses from the profile whether the instance is private or federated. A private
+  instance answers 404 to `/.well-known/auralith` and refuses signed requests, so a stranger
+  cannot even learn its id; the choice is stored and overrides
+  `AURALITH_FEDERATION_ENABLED`, which is only the starting value.
+- The federation card in the profile shows the instance identity and the paired instances,
+  pairs with another instance by URL and removes it. The pairing secret is shown once.
+- Uploads are judged by their content: an ID3 tag over arbitrary bytes, a frame header
+  without audio behind it, or a file whose real container does not match its extension are
+  refused with 400 instead of reaching storage or becoming a zero-duration track.
 - Federation foundation (V2): an instance publishes its identity at
   `GET /.well-known/auralith`, pairs with another instance by URL with a secret that is
   shown once, and accepts HMAC-signed requests that are refused when stale or replayed.

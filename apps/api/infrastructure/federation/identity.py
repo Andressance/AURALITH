@@ -4,6 +4,10 @@ The id and the secret live in ``instance_settings`` so they survive restarts and
 redeploys. Rotating the id would orphan every pairing and rotating the secret
 would break every instance already paired with this one, so both are created
 once and then read back.
+
+The owner also chooses whether the instance is private or federated from the
+profile page. That choice is stored too, so it beats the environment: the env
+variable is only the starting point of a fresh install.
 """
 
 import os
@@ -20,9 +24,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 INSTANCE_ID_KEY = "federation_instance_id"
 INSTANCE_SECRET_KEY = "federation_secret"
+# What the owner picked in the profile page, which overrides the env default.
+FEDERATION_MODE_KEY = "federation_mode"
 
 # Bumped only when a change cannot be read by the previous protocol.
 PROTOCOL_VERSION = 1
+
+MODE_PRIVATE = "private"
+MODE_FEDERATED = "federated"
+MODES = (MODE_PRIVATE, MODE_FEDERATED)
 
 SECRET_BYTES = 32
 MIN_SECRET_LENGTH = 32
@@ -30,13 +40,19 @@ NAME_LIMIT = 120
 DEFAULT_NAME = "Auralith"
 
 
-def federation_enabled() -> bool:
-    """Federation is opt-in: nothing is signed or accepted until the owner enables it."""
-    return os.getenv("AURALITH_FEDERATION_ENABLED", "false").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+def default_mode() -> str:
+    """What a fresh install does before the owner chooses: federation is opt-in."""
+    opted_in = os.getenv("AURALITH_FEDERATION_ENABLED", "false").strip().lower()
+    return MODE_FEDERATED if opted_in in {"1", "true", "yes"} else MODE_PRIVATE
+
+
+def federation_mode(db: "Session") -> str:
+    stored = get_setting(db, FEDERATION_MODE_KEY)
+    return stored if stored in MODES else default_mode()
+
+
+def federation_enabled(db: "Session") -> bool:
+    return federation_mode(db) == MODE_FEDERATED
 
 
 def instance_name() -> str:
@@ -77,7 +93,7 @@ def instance_secret(db: "Session") -> str:
 
 def public_identity(db: "Session") -> dict:
     """What another instance may learn without pairing: no secret, ever."""
-    enabled = federation_enabled()
+    enabled = federation_enabled(db)
     return {
         "protocol": PROTOCOL_VERSION,
         "instance_id": instance_id(db),

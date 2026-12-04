@@ -22,6 +22,14 @@
   export let onExportHistory;
   export let onDeleteHistory;
   export let onChangeStorageMode = () => {};
+  export let federationSettings = null;
+  export let federationBusy = false;
+  export let federationStatus = "";
+  export let federationSecret = "";
+  export let federationUrl = "";
+  export let onChangeFederationMode = () => {};
+  export let onAddFederationInstance = () => {};
+  export let onRemoveFederationInstance = () => {};
   export let onLogout;
   export let onCreateInvitation;
   export let onCopyInvitation;
@@ -145,6 +153,71 @@
           {#if storageStatus}
             <p class="history-status" role="status">{storageStatus}</p>
           {/if}
+        {/if}
+      </div>
+    </section>
+  {/if}
+  {#if profile?.role === "owner" && federationSettings}
+    <section class="profile-account-actions">
+      <div>
+        <span>Federación</span>
+        <p>Una instancia privada no publica nada y solo existe para ti. Una federada se anuncia y acepta peticiones firmadas de las instancias que emparejes; nunca da acceso a tu biblioteca.</p>
+      </div>
+      <div class="storage-choices">
+        <button
+          type="button"
+          class:active={federationSettings.mode === "private"}
+          onclick={() => onChangeFederationMode("private")}
+          disabled={federationBusy}
+        >
+          <strong>Privada</strong>
+          <span>No responde a otras instancias ni publica su identidad.</span>
+        </button>
+        <button
+          type="button"
+          class:active={federationSettings.mode === "federated"}
+          onclick={() => onChangeFederationMode("federated")}
+          disabled={federationBusy}
+        >
+          <strong>Federada</strong>
+          <span>Se anuncia en {federationSettings.discovery} y acepta peticiones firmadas de las instancias emparejadas.</span>
+        </button>
+        {#if federationSettings.mode === "federated"}
+          <p class="history-status">Identidad: {federationSettings.instance_id}</p>
+          {#each federationSettings.instances as instance (instance.instance_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{instance.name || instance.base_url}</strong>
+                <span>{instance.base_url} · {instance.status === "paired" ? "emparejada" : "sin confirmar"}</span>
+              </div>
+              <button
+                type="button"
+                onclick={() => onRemoveFederationInstance(instance.instance_id)}
+                disabled={federationBusy}
+              >Quitar</button>
+            </div>
+          {/each}
+          <form
+            class="federation-form"
+            onsubmit={(event) => {
+              event.preventDefault();
+              onAddFederationInstance();
+            }}
+          >
+            <input
+              bind:value={federationUrl}
+              placeholder="https://otra-instancia"
+              aria-label="URL de la otra instancia"
+              maxlength="255"
+            />
+            <button type="submit" disabled={federationBusy || !federationUrl.trim()}>Emparejar</button>
+          </form>
+          {#if federationSecret}
+            <p class="federation-secret">Secreto para la otra instancia (se muestra una sola vez): <code>{federationSecret}</code></p>
+          {/if}
+        {/if}
+        {#if federationStatus}
+          <p class="history-status" role="status">{federationStatus}</p>
         {/if}
       </div>
     </section>

@@ -774,7 +774,10 @@ El propietario puede cambiar entre **Copias** y **Repartido** desde la sección 
 
 ## Federación (V2, primera fase)
 
-La federación permitirá que usuarios de instancias distintas interactúen sin un servidor central. De momento está la **base**: identidad, descubrimiento, emparejamiento y peticiones firmadas. Está apagada por defecto con `AURALITH_FEDERATION_ENABLED=false`; con el flag apagado la instancia se anuncia pero no acepta nada firmado.
+La federación permitirá que usuarios de instancias distintas interactúen sin un servidor central. De momento está la **base**: identidad, descubrimiento, emparejamiento y peticiones firmadas. Por defecto la instancia es **privada**: no responde ni siquiera a `/.well-known/auralith` y rechaza cualquier petición firmada, así que un desconocido no puede saber que existe.
+
+- **Privada o federada, desde el perfil**: el propietario elige en *Perfil → Federación* (o con `POST /api/federation/settings` y `{"mode": "private"|"federated"}`). La elección se guarda en `instance_settings`, se aplica al momento y sobrevive a reinicios; `AURALITH_FEDERATION_ENABLED` solo marca el valor inicial de una instalación nueva.
+- **La tarjeta de Federación** muestra la identidad de la instancia, las instancias emparejadas con su estado, un formulario para emparejar por URL y el botón de quitar. El secreto de emparejamiento se enseña una única vez, en el momento de crearlo.
 
 - **Identidad**: un `instance_id` y un secreto de firma que se crean una vez y viven en `instance_settings`, así sobreviven a reinicios y despliegues. Se publica solo el id (y el nombre, `AURALITH_INSTANCE_NAME`) en `GET /.well-known/auralith`.
 - **Descubrimiento**: `POST /api/federation/instances` con `{"url": "https://otra-instancia"}` lee el `/.well-known/auralith` remoto. Solo se acepta HTTPS, sin credenciales ni query, sin seguir redirecciones y rechazando hosts que resuelvan a loopback, rangos privados, link-local (metadatos de nube) o reservados.
@@ -794,6 +797,12 @@ requests.post("https://otra-instancia/api/federation/verify", headers=headers)
 ```
 
 Todavía **no** hay amigos remotos, playlists remotas ni acceso a bibliotecas ajenas: esta fase solo demuestra quién es cada instancia y que una petición es auténtica y reciente. Estar emparejado nunca dará acceso a una biblioteca; cada recurso tendrá que comprobar sus propios permisos.
+
+## Subidas: cero confianza
+
+El nombre del archivo y el `Content-Type` que manda el navegador los elige quien sube, así que no deciden nada: solo indican qué estructura tiene que haber dentro. Antes de guardar una canción se comprueba el contenido real (cabecera FLAC, o una cabecera de trama MPEG con bitrate, frecuencia y capa existentes), después Mutagen tiene que reconocer el mismo formato que dice la extensión y con duración mayor que cero, y la portada incrustada pasa por el mismo límite de tamaño que las subidas normales. Un MP3 que solo tiene una etiqueta ID3 y bytes cualesquiera, o un FLAC que en realidad es otra cosa, se rechazan con 400 y no llegan al almacenamiento.
+
+Nada que venga de otra instancia se ejecuta ni se sirve sin comprobarlo: la federación actual solo intercambia identidad y firmas, y cuando existan bibliotecas remotas cada archivo tendrá que pasar por esta misma validación y por los permisos del recurso antes de reproducirse.
 
 Las lecturas siempre prueban el backend que sirvió el archivo la última vez y después los demás, así que da igual dónde esté cada canción: se reproduce igual y un proveedor con la cuota agotada se salta solo.
 

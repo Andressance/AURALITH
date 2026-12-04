@@ -3,11 +3,14 @@
 Nothing here reads another instance's library. This layer only answers who an
 instance is, lets the owner pair with another instance, and proves that a request
 really came from it: the pieces remote friends and remote sharing will stand on.
+
+A private instance (the default) exposes nothing: its discovery endpoint answers
+404 and signed requests are refused, so a stranger cannot even learn its id.
 """
 
 import logging
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -17,6 +20,7 @@ from sqlalchemy.orm import Session
 from apps.api.core.security import SlidingWindowRateLimiter
 from apps.api.deps import current_user, db_session, require_owner
 from apps.api.infrastructure.federation import discovery, identity, signing
+from apps.api.instance_settings import set_setting
 from apps.api.models import FederationNonce, RemoteInstance, User, normalize_utc
 
 logger = logging.getLogger(__name__)
@@ -39,9 +43,16 @@ class InstancePayload(BaseModel):
     )
 
 
-def _require_enabled() -> None:
-    if not identity.federation_enabled():
-        raise HTTPException(status_code=403, detail="Federation is disabled on this instance")
+class FederationModePayload(BaseModel):
+    mode: Literal["private", "federated"]
+
+
+def _require_enabled(db: Session) -> None:
+    if not identity.federation_enabled(db):
+        raise HTTPException(
+            status_code=403,
+            detail="This instance is private; switch it to federated first",
+        )
 
 
 def _serialize(remote: RemoteInstance) -> dict:
@@ -60,6 +71,20 @@ def _serialize(remote: RemoteInstance) -> dict:
     }
 
 
+def _status(db: Session) -> dict:
+    remotes = db.scalars(select(RemoteInstance).order_by(RemoteInstance.id)).all()
+    mode = identity.federation_mode(db)
+    return {
+        "mode": mode,
+        "enabled": mode == identity.MODE_FEDERATED,
+        "protocol": identity.PROTOCOL_VERSION,
+        "instance_id": identity.instance_id(db),
+        "name": identity.instance_name(),
+        "discovery": discovery.WELL_KNOWN_PATH,
+        "instances": [_serialize(remote) for remote in remotes],
+    }
+
+
 def _find(db: Session, instance_id: str) -> RemoteInstance | None:
     return db.scalar(
         select(RemoteInstance).where(RemoteInstance.instance_id == instance_id)
@@ -68,7 +93,13 @@ def _find(db: Session, instance_id: str) -> RemoteInstance | None:
 
 @router.get("/.well-known/auralith")
 def well_known(db: Annotated[Session, Depends(db_session)]):
-    """Public identity: what another instance reads before pairing."""
+    """Public identity: what another instance reads before pairing.
+
+    A private instance does not answer at all, so its id, name and existence stay
+    with its owner.
+    """
+    if not identity.federation_enabled(db):
+        raise HTTPException(status_code=404, detail="Not found")
     return {
         **identity.public_identity(db),
         "discovery": discovery.WELL_KNOWN_PATH,
@@ -93,15 +124,21 @@ def federation_status(
 ):
     """This instance's federation identity and the instances paired with it."""
     require_owner(user)
-    remotes = db.scalars(select(RemoteInstance).order_by(RemoteInstance.id)).all()
-    return {
-        "enabled": identity.federation_enabled(),
-        "protocol": identity.PROTOCOL_VERSION,
-        "instance_id": identity.instance_id(db),
-        "name": identity.instance_name(),
-        "discovery": discovery.WELL_KNOWN_PATH,
-        "instances": [_serialize(remote) for remote in remotes],
-    }
+    return _status(db)
+
+
+@router.post("/api/federation/settings")
+def update_federation_settings(
+    payload: FederationModePayload,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Switch between private and federated, now and after the next restart."""
+    require_owner(user)
+    set_setting(db, identity.FEDERATION_MODE_KEY, payload.mode)
+    db.commit()
+    logger.info("Federation mode set to %s", payload.mode)
+    return _status(db)
 
 
 @router.post("/api/federation/instances", status_code=201)
@@ -117,7 +154,7 @@ def add_instance(
     other instance signs its first request.
     """
     require_owner(user)
-    _require_enabled()
+    _require_enabled(db)
     try:
         found = discovery.fetch_identity(payload.url)
     except discovery.DiscoveryError as error:
@@ -187,7 +224,7 @@ async def verify_instance(
     signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
 ):
     """Prove a paired instance, refusing stale signatures and replayed nonces."""
-    _require_enabled()
+    _require_enabled(db)
     sender = (instance or "").strip()
     if not sender:
         raise HTTPException(status_code=401, detail="Signed request headers are missing")

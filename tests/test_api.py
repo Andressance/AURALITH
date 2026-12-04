@@ -358,6 +358,31 @@ def test_cross_origin_upload_error_has_cors_headers():
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
 
 
+def test_upload_refuses_a_file_that_only_looks_like_mp3():
+    login()
+    # An ID3 tag in front of an executable: exactly what a renamed payload looks like.
+    payload = b"ID3\x04\x00\x00\x00\x00\x00\x0a" + b"MZ\x90\x00" + b"\x00" * 512
+
+    response = client.post(
+        "/api/tracks", files={"file": ("payload.mp3", payload, "audio/mpeg")}
+    )
+
+    assert response.status_code == 400
+
+
+def test_upload_refuses_a_frame_without_real_audio_behind_it():
+    login()
+    # A plausible MPEG frame header is not enough: it has to parse as audio.
+    payload = b"\xff\xfb\x90\x64" + b"\x00" * 512
+
+    response = client.post(
+        "/api/tracks", files={"file": ("empty.mp3", payload, "audio/mpeg")}
+    )
+
+    assert response.status_code == 400
+    assert "audio" in response.json()["detail"].lower()
+
+
 def test_csv_import_matches_tracks_and_adds_only_exact_matches():
     login()
     from apps.api.models import User
