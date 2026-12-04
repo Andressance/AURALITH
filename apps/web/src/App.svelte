@@ -399,9 +399,13 @@
       federationUrl = "";
       federationSecret = instance.secret || "";
       federationSettings = await api("/api/federation");
-      federationStatus = federationSecret
-        ? "Emparejamiento creado. Copia el secreto ahora: no se vuelve a mostrar."
-        : "Instancia actualizada.";
+      if (federationSecret) {
+        federationStatus = "Emparejamiento creado. Copia el secreto ahora: no se vuelve a mostrar.";
+      } else if (instance.pairing?.paired) {
+        federationStatus = "Emparejadas en un paso: el secreto ya está en las dos instancias.";
+      } else {
+        federationStatus = "Instancia actualizada. El emparejamiento automático no se completó.";
+      }
     } catch (cause) {
       federationStatus = cause.message;
     } finally {
