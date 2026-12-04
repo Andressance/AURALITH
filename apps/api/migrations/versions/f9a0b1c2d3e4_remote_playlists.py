@@ -69,7 +69,6 @@ def _create_received() -> None:
         ),
         sa.Column("instance_id", sa.String(length=64), nullable=False),
         sa.Column("remote_playlist_id", sa.Integer(), nullable=False),
-        sa.Column("share_id", sa.Integer(), nullable=True),
         sa.Column("owner_key", sa.String(length=32), nullable=False),
         sa.Column("owner_username", sa.String(length=64), nullable=False),
         sa.Column("owner_display_name", sa.String(length=120), nullable=True),

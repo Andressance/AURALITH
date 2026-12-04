@@ -40,9 +40,6 @@ def upgrade() -> None:
         sa.UniqueConstraint("instance_id", name="uq_pairing_request"),
     )
     op.create_index(
-        "ix_pairing_requests_instance_id", TABLE, ["instance_id"]
-    )
-    op.create_index(
         "ix_pairing_requests_source_address", TABLE, ["source_address"]
     )
 

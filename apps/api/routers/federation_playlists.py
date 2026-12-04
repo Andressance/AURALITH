@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 KEY_PATTERN = r"^[A-Za-z0-9_-]+$"
+MAX_TRACKS_BYTES = 2_000_000
 
 
 class RemoteTrack(BaseModel):
@@ -47,7 +48,6 @@ class RemoteTrack(BaseModel):
 
 class SharedPlaylistPayload(BaseModel):
     to_key: str = Field(min_length=8, max_length=64, pattern=KEY_PATTERN)
-    share_id: int
     playlist_id: int
     owner_key: str = Field(min_length=8, max_length=64, pattern=KEY_PATTERN)
     owner_username: str = Field(min_length=1, max_length=64)
@@ -120,12 +120,16 @@ def receive_playlist(
             name=payload.name,
         )
         db.add(row)
-    row.share_id = payload.share_id
     row.owner_username = payload.owner_username
     row.owner_display_name = payload.owner_display_name
     row.name = payload.name
     row.role = payload.role
-    row.tracks = json.dumps([track.model_dump() for track in payload.tracks])
+    encoded = json.dumps([track.model_dump() for track in payload.tracks])
+    if len(encoded.encode("utf-8")) > MAX_TRACKS_BYTES:
+        raise HTTPException(
+            status_code=413, detail="That playlist is too large to share"
+        )
+    row.tracks = encoded
     row.track_count = len(payload.tracks)
     row.updated_at = _now()
     db.commit()

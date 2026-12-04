@@ -562,6 +562,7 @@
   async function loadRemotePlaylists() {
     try {
       remotePlaylists = await api("/api/remote-playlists");
+      remotePlaylistsStatus = "";
     } catch (cause) {
       remotePlaylists = [];
       remotePlaylistsStatus = cause.message;

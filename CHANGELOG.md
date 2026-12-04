@@ -30,7 +30,9 @@ All notable changes to Auralith are documented here. The format follows
   source pushes a fresh snapshot when tracks are added or removed, the receiver can ask
   for a refresh, and revoking the share (or the source answering 404) removes the
   reference instead of leaving stale access. Installing a reference requires an accepted
-  remote friendship, so a paired but unrelated instance is refused with 403.
+  remote friendship, so a paired but unrelated instance is refused with 403. Removing or
+  blocking the friend, deleting the source playlist and unpairing the instance all
+  withdraw the playlists in both directions instead of leaving rows behind.
 - Federation protocol version 5, which announces the remote-playlist endpoints as
   `remote-playlists`.
 - Federation protocol version 4: an unsolicited pairing waits for the receiving

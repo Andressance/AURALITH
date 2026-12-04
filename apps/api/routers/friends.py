@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from apps.api import friendships
 from apps.api.deps import current_user, db_session
 from apps.api.infrastructure.federation import friendship, identity
+from apps.api.infrastructure.federation import playlists as playlist_wire
 from apps.api.models import (
     Friendship,
     RemoteFriendship,
@@ -564,6 +565,7 @@ def remove_remote_friend(
                 "from_key": identity.user_federation_key(db, user),
             },
         )
+    playlist_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
     db.delete(row)
     db.commit()
     return _overview(db, user)
@@ -595,6 +597,7 @@ def block_remote_friend(
             logger.warning(
                 "Could not tell %s about the block: %s", row.instance_id, error
             )
+    playlist_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
     row.status = "blocked"
     row.responded_at = _now()
     db.commit()

@@ -1,4 +1,4 @@
-"""Playlist CRUD, CSV import and playlist cover endpoints."""
+"""Playlist CRUD, CSV import, covers and read-only remote sharing."""
 
 import logging
 import re
@@ -323,6 +323,32 @@ def delete_playlist(
     user: Annotated[User, Depends(current_user)],
 ):
     playlist = owned_playlist(db, user, playlist_id)
+    for share in db.scalars(
+        select(RemotePlaylistShare).where(
+            RemotePlaylistShare.playlist_id == playlist_id
+        )
+    ).all():
+        remote = db.scalar(
+            select(RemoteInstance).where(
+                RemoteInstance.instance_id == share.instance_id
+            )
+        )
+        if remote is not None and remote.secret:
+            try:
+                deliver(
+                    db,
+                    remote,
+                    playlist_wire.REVOKE_PATH,
+                    {"to_key": share.remote_key, "playlist_id": playlist_id},
+                )
+            except RemoteDeliveryError as error:
+                logger.warning(
+                    "Could not revoke deleted playlist %s on %s: %s",
+                    playlist_id,
+                    share.instance_id,
+                    error,
+                )
+        db.delete(share)
     db.query(PlaylistTrack).filter(PlaylistTrack.playlist_id == playlist_id).delete()
     db.query(PlaylistShare).filter(PlaylistShare.playlist_id == playlist_id).delete()
     db.delete(playlist)
@@ -795,6 +821,7 @@ def share_playlist_with_remote_friend(
         )
     )
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    created = share is None
     if share is None:
         share = RemotePlaylistShare(
             playlist_id=playlist.id,
@@ -816,14 +843,16 @@ def share_playlist_with_remote_friend(
     try:
         status, _ = playlist_wire.push(db, remote, share)
     except RemoteDeliveryError as error:
-        db.delete(share)
-        db.commit()
+        if created:
+            db.delete(share)
+            db.commit()
         raise HTTPException(
             status_code=502, detail=f"Could not reach that instance: {error}"
         ) from error
     if status != 200:
-        db.delete(share)
-        db.commit()
+        if created:
+            db.delete(share)
+            db.commit()
         raise HTTPException(status_code=502, detail="That instance refused the playlist")
     logger.info(
         "Playlist %s shared with %s on %s",

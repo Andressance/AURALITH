@@ -14,7 +14,15 @@ from apps.api.infrastructure.federation.friendship import (
     RemoteDeliveryError,
     deliver,
 )
-from apps.api.models import Playlist, PlaylistTrack, RemoteInstance, Track, User
+from apps.api.models import (
+    Playlist,
+    PlaylistTrack,
+    RemoteInstance,
+    RemotePlaylistShare,
+    SharedRemotePlaylist,
+    Track,
+    User,
+)
 
 RECEIVE_PATH = "/api/federation/playlists/receive"
 REVOKE_PATH = "/api/federation/playlists/revoke"
@@ -63,7 +71,6 @@ def payload(db: Session, share) -> dict:
     body = snapshot(db, playlist)
     return {
         "to_key": share.remote_key,
-        "share_id": share.id,
         "playlist_id": playlist.id,
         "owner_key": identity.user_federation_key(db, owner),
         "owner_username": owner.username,
@@ -77,3 +84,35 @@ def payload(db: Session, share) -> dict:
 def push(db: Session, remote: RemoteInstance, share) -> tuple[int, dict]:
     """Send the current snapshot to the instance the playlist was shared with."""
     return deliver(db, remote, RECEIVE_PATH, payload(db, share))
+
+
+def purge_pair(db: Session, user_id: int, instance_id: str, remote_key: str) -> int:
+    """Forget every remote playlist between this account and that remote account.
+
+    Deletes both directions that live on this side: playlists of this account
+    shared with the remote account, and references to the remote account's
+    playlists. The caller commits, because it is either the side that ended the
+    friendship or the side answering the other end's signed remove or block, so
+    each instance cleans its own half.
+    """
+    shares = db.scalars(
+        select(RemotePlaylistShare)
+        .join(Playlist, Playlist.id == RemotePlaylistShare.playlist_id)
+        .where(
+            Playlist.user_id == user_id,
+            RemotePlaylistShare.instance_id == instance_id,
+            RemotePlaylistShare.remote_key == remote_key,
+        )
+    ).all()
+    for share in shares:
+        db.delete(share)
+    received = db.scalars(
+        select(SharedRemotePlaylist).where(
+            SharedRemotePlaylist.user_id == user_id,
+            SharedRemotePlaylist.instance_id == instance_id,
+            SharedRemotePlaylist.owner_key == remote_key,
+        )
+    ).all()
+    for row in received:
+        db.delete(row)
+    return len(shares) + len(received)

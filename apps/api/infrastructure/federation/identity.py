@@ -33,6 +33,7 @@ FEDERATION_MODE_KEY = "federation_mode"
 # 3 adds the signed remote-friendship endpoints.
 # 4 makes an unsolicited pairing wait for the receiving owner's approval, so a
 # fake instance can no longer turn itself into a peer and churn the table.
+# 5 adds the signed read-only remote-playlist endpoints.
 PROTOCOL_VERSION = 5
 
 MODE_PRIVATE = "private"

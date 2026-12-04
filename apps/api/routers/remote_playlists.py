@@ -6,7 +6,6 @@ the playlist makes this copy disappear instead of leaving stale access.
 """
 
 import json
-import logging
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -22,8 +21,6 @@ from apps.api.infrastructure.federation.friendship import (
     deliver,
 )
 from apps.api.models import RemoteInstance, SharedRemotePlaylist, User, normalize_utc
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -68,6 +65,12 @@ def _serialize(db: Session, row: SharedRemotePlaylist, with_tracks: bool) -> dic
 def _apply(row: SharedRemotePlaylist, body: dict) -> None:
     if body.get("name"):
         row.name = str(body["name"])[: wire.NAME_LIMIT]
+    if body.get("owner_username"):
+        row.owner_username = str(body["owner_username"])[:64]
+    if body.get("owner_display_name"):
+        row.owner_display_name = str(body["owner_display_name"])[:120]
+    if body.get("role"):
+        row.role = str(body["role"])[:16]
     tracks = body.get("tracks")
     if isinstance(tracks, list):
         row.tracks = json.dumps(tracks)

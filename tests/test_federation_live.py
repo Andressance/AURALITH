@@ -241,6 +241,60 @@ def _insert_track(instance, playlist_id=None, title="Night drive", artist="Aural
     return track_id
 
 
+def _share_playlist(source, target, name):
+    playlist = source.post("/api/playlists", json={"name": name}).json()
+    _insert_track(source, playlist["id"], title=f"{name} track")
+    shared = source.post(
+        f"/api/playlists/{playlist['id']}/remote-shares",
+        json={"handle": f"owner@{target.base_url}"},
+    )
+    assert shared.status_code == 200, shared.text
+    return playlist, shared.json()["shares"][0]
+
+
+def _assert_remote_playlists_gone(alpha, bravo, alpha_playlist, bravo_playlist):
+    assert alpha.get("/api/remote-playlists").json() == []
+    assert bravo.get("/api/remote-playlists").json() == []
+    assert alpha.get(
+        f"/api/playlists/{alpha_playlist['id']}/remote-shares"
+    ).json()["shares"] == []
+    assert bravo.get(
+        f"/api/playlists/{bravo_playlist['id']}/remote-shares"
+    ).json()["shares"] == []
+
+
+def test_blocking_a_remote_friend_revokes_playlists_in_both_directions(cluster):
+    alpha, bravo = cluster.instances
+    _befriend(alpha, bravo)
+    alpha_playlist, _ = _share_playlist(alpha, bravo, "Alpha mix")
+    bravo_playlist, _ = _share_playlist(bravo, alpha, "Bravo mix")
+    assert [row["name"] for row in bravo.get("/api/remote-playlists").json()] == [
+        "Alpha mix"
+    ]
+    assert [row["name"] for row in alpha.get("/api/remote-playlists").json()] == [
+        "Bravo mix"
+    ]
+
+    friend = alpha.get("/api/friends").json()["remote"]["friends"][0]
+    blocked = alpha.post(f"/api/friends/remote/{friend['request_id']}/block")
+
+    assert blocked.status_code == 200
+    _assert_remote_playlists_gone(alpha, bravo, alpha_playlist, bravo_playlist)
+
+
+def test_removing_a_remote_friend_revokes_playlists_in_both_directions(cluster):
+    alpha, bravo = cluster.instances
+    _befriend(alpha, bravo)
+    alpha_playlist, _ = _share_playlist(alpha, bravo, "Alpha mix")
+    bravo_playlist, _ = _share_playlist(bravo, alpha, "Bravo mix")
+
+    friend = alpha.get("/api/friends").json()["remote"]["friends"][0]
+    removed = alpha.delete(f"/api/friends/remote/{friend['request_id']}")
+
+    assert removed.status_code == 200
+    _assert_remote_playlists_gone(alpha, bravo, alpha_playlist, bravo_playlist)
+
+
 def test_remote_playlist_is_shared_read_only_and_revoked(cluster):
     alpha, bravo = cluster.instances
     _befriend(alpha, bravo)
@@ -281,6 +335,29 @@ def test_remote_playlist_is_shared_read_only_and_revoked(cluster):
     ).status_code == 200
     assert bravo.get("/api/remote-playlists").json() == []
 
+    # Deleting the source playlist also withdraws the remote reference.
+    again = alpha.post(
+        f"/api/playlists/{playlist['id']}/remote-shares",
+        json={"handle": f"owner@{bravo.base_url}"},
+    )
+    assert again.status_code == 200
+    assert bravo.get("/api/remote-playlists").json()
+    assert alpha.delete(f"/api/playlists/{playlist['id']}").status_code == 200
+    assert bravo.get("/api/remote-playlists").json() == []
+
+
+def test_unpairing_forgets_remote_playlists(cluster):
+    alpha, bravo = cluster.instances
+    _befriend(alpha, bravo)
+    _share_playlist(alpha, bravo, "Alpha mix")
+    assert bravo.get("/api/remote-playlists").json()
+
+    instance_id = alpha.get("/api/federation").json()["instances"][0]["instance_id"]
+    assert alpha.delete(f"/api/federation/instances/{instance_id}").status_code == 200
+
+    assert alpha.get("/api/remote-playlists").json() == []
+    assert bravo.get("/api/remote-playlists").json() == []
+
 
 def test_only_remote_friends_receive_a_playlist(cluster):
     alpha, bravo = cluster.instances
@@ -312,7 +389,6 @@ def test_an_instance_cannot_inject_a_playlist_without_a_friendship(cluster):
     assert lookup.status_code == 200
     payload = {
         "to_key": lookup.json()["key"],
-        "share_id": 1,
         "playlist_id": 1,
         "owner_key": "b" * 32,
         "owner_username": "owner",

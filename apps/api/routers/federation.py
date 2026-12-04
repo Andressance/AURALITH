@@ -2,7 +2,7 @@
 
 Nothing here reads another instance's library. This layer only answers who an
 instance is, lets the owner pair with another instance, and proves that a request
-really came from it: the pieces remote friends and remote sharing will stand on.
+really came from it: the pieces remote friends and remote playlists stand on.
 
 A private instance (the default) exposes nothing: its discovery endpoint answers
 404 and signed requests are refused, so a stranger cannot even learn its id.
@@ -29,6 +29,8 @@ from apps.api.models import (
     PairingRequest,
     RemoteFriendship,
     RemoteInstance,
+    RemotePlaylistShare,
+    SharedRemotePlaylist,
     User,
     normalize_utc,
 )
@@ -49,8 +51,9 @@ pair_rate_limiter = SlidingWindowRateLimiter()
 DEFAULT_PAIR_LIMIT = 10
 PAIR_LIMIT_ENV = "AURALITH_FEDERATION_PAIR_LIMIT_PER_MINUTE"
 PAIR_WINDOW_SECONDS = 60
-# A ceiling keeps the table bounded, but reaching it never refuses a newcomer:
-# see _make_room. It can be lowered on a small instance.
+# A ceiling keeps the table bounded. It is only reached by the owner accepting
+# requests, so a full table is resolved by removing one, never by churn. It can
+# be lowered on a small instance.
 DEFAULT_MAX_INSTANCES = 100
 MAX_INSTANCES_ENV = "AURALITH_FEDERATION_MAX_INSTANCES"
 # Requests that wait for the owner are not peers and have their own queue.
@@ -479,6 +482,16 @@ def remove_instance(
     db.execute(
         delete(RemoteFriendship).where(RemoteFriendship.instance_id == instance_id)
     )
+    db.execute(
+        delete(RemotePlaylistShare).where(
+            RemotePlaylistShare.instance_id == instance_id
+        )
+    )
+    db.execute(
+        delete(SharedRemotePlaylist).where(
+            SharedRemotePlaylist.instance_id == instance_id
+        )
+    )
     db.commit()
     logger.info("Removed instance %s (peer notified: %s)", instance_id, peer_notified)
     return {"removed": instance_id, "peer_notified": peer_notified}
@@ -749,6 +762,12 @@ async def unpair_instance(
     db.execute(delete(FederationNonce).where(FederationNonce.instance_id == sender))
     db.execute(
         delete(RemoteFriendship).where(RemoteFriendship.instance_id == sender)
+    )
+    db.execute(
+        delete(RemotePlaylistShare).where(RemotePlaylistShare.instance_id == sender)
+    )
+    db.execute(
+        delete(SharedRemotePlaylist).where(SharedRemotePlaylist.instance_id == sender)
     )
     db.commit()
     logger.info("Instance %s ended the pairing", sender)

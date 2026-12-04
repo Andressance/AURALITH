@@ -264,7 +264,8 @@ class PairingRequest(Base):
     __tablename__ = "pairing_requests"
     __table_args__ = (UniqueConstraint("instance_id", name="uq_pairing_request"),)
     id = Column(Integer, primary_key=True)
-    instance_id = Column(String(64), nullable=False, index=True)
+    # The unique constraint already indexes this column.
+    instance_id = Column(String(64), nullable=False)
     base_url = Column(String(255), nullable=False)
     name = Column(String(120))
     secret = Column(String(128), nullable=False)
@@ -360,7 +361,6 @@ class SharedRemotePlaylist(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     instance_id = Column(String(64), nullable=False, index=True)
     remote_playlist_id = Column(Integer, nullable=False)
-    share_id = Column(Integer, nullable=True)
     owner_key = Column(String(32), nullable=False)
     owner_username = Column(String(64), nullable=False)
     owner_display_name = Column(String(120))
