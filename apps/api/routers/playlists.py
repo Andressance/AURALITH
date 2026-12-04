@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from apps.api import friendships
 from apps.api.core.playlist_import import (
     MAX_CSV_BYTES,
     match_playlist_rows,
@@ -414,6 +415,88 @@ def list_playlist_shares(
         }
         for share, account in rows
     ]
+
+
+@router.get("/api/playlists/{playlist_id}/friends")
+def list_playlist_friends(
+    playlist_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Accepted friends and whether they already have access to this playlist."""
+    owned_playlist(db, user, playlist_id)
+    items = []
+    for row in friendships.rows_for(db, user.id):
+        if row.status != "accepted":
+            continue
+        account = db.get(User, friendships.other_id(row, user.id))
+        if account is None:
+            continue
+        share = db.scalar(
+            select(PlaylistShare).where(
+                PlaylistShare.playlist_id == playlist_id,
+                PlaylistShare.user_id == account.id,
+            )
+        )
+        items.append(
+            {
+                "user_id": account.id,
+                "username": account.username,
+                "display_name": account.display_name,
+                "role": ("editor" if share.can_edit else "viewer") if share else None,
+            }
+        )
+    return items
+
+
+@router.post("/api/playlists/{playlist_id}/shares/friends/{account_id}")
+def share_playlist_with_friend(
+    playlist_id: int,
+    account_id: int,
+    payload: dict,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Give an accepted friend access, reusing the normal playlist share.
+
+    The friend guard lives here rather than in the generic share endpoint: an
+    owner can still share by username with anyone on the instance, but the
+    friends panel can never widen access to a non-friend by mistake.
+    """
+    owned_playlist(db, user, playlist_id)
+    account = db.get(User, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if account.id == user.id:
+        raise HTTPException(status_code=400, detail="You already own this playlist")
+    if not friendships.are_friends(db, user.id, account.id):
+        raise HTTPException(status_code=403, detail="Only friends can be added here")
+    can_edit = parse_share_role(payload)
+    existing = db.scalar(
+        select(PlaylistShare).where(
+            PlaylistShare.playlist_id == playlist_id,
+            PlaylistShare.user_id == account.id,
+        )
+    )
+    if existing:
+        existing.can_edit = can_edit
+    else:
+        db.add(
+            PlaylistShare(
+                playlist_id=playlist_id,
+                user_id=account.id,
+                can_edit=can_edit,
+                saved=True,
+            )
+        )
+    db.commit()
+    return {
+        "user_id": account.id,
+        "username": account.username,
+        "display_name": account.display_name,
+        "role": "editor" if can_edit else "viewer",
+        "saved": True,
+    }
 
 
 def parse_share_role(payload: dict) -> bool:

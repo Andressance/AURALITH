@@ -20,6 +20,12 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Local friends: send, accept, decline and cancel requests by username, remove a friend
+  and block or unblock an account. A blocked account cannot send new requests back.
+  Friendships are mutual and local to the instance.
+- Share a playlist with a friend in one click from the share panel, reusing the existing
+  viewer/editor shares; a non-friend is refused with 403 and removing the friend leaves
+  already-granted playlist access untouched.
 - The owner chooses from the profile whether the instance is private or federated. A private
   instance answers 404 to `/.well-known/auralith` and refuses signed requests, so a stranger
   cannot even learn its id; the choice is stored and overrides

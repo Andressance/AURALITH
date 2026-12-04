@@ -173,6 +173,10 @@
   let federationStatus = "";
   let federationSecret = "";
   let federationUrl = "";
+  let friends = null;
+  let friendsBusy = false;
+  let friendsStatus = "";
+  let friendUsername = "";
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -301,6 +305,7 @@
     profileName = profile.display_name || profile.username;
     profileUsername = profile.username;
     authenticated = true;
+    await loadFriends();
     await Promise.all([loadTracks(), loadPlaylists(), loadFavorites()]);
     if (profile.role === "owner") {
       await loadOwnerUsers();
@@ -418,6 +423,68 @@
     } finally {
       federationBusy = false;
     }
+  }
+
+  async function loadFriends() {
+    try {
+      friends = await api("/api/friends");
+    } catch {
+      // An instance without the friendships table hides the section.
+      friends = null;
+    }
+  }
+
+  async function friendAction(path, options = {}, message = "") {
+    if (friendsBusy) return;
+    friendsBusy = true;
+    friendsStatus = "";
+    try {
+      friends = await api(path, options);
+      friendsStatus = message;
+    } catch (cause) {
+      friendsStatus = cause.message;
+    } finally {
+      friendsBusy = false;
+    }
+  }
+
+  async function sendFriendRequest() {
+    const username = friendUsername.trim();
+    if (friendsBusy || !username) return;
+    friendsBusy = true;
+    friendsStatus = "";
+    try {
+      const result = await api("/api/friends/requests", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username })
+      });
+      friendUsername = "";
+      friendsStatus =
+        result.result === "accepted"
+          ? "Solicitud aceptada: ya sois amigos."
+          : "Solicitud enviada. Esperando respuesta.";
+      friends = result;
+    } catch (cause) {
+      friendsStatus = cause.message;
+    } finally {
+      friendsBusy = false;
+    }
+  }
+
+  const acceptFriend = (id) => friendAction(`/api/friends/requests/${id}/accept`, { method: "POST" }, "Solicitud aceptada.");
+  const declineFriend = (id) => friendAction(`/api/friends/requests/${id}/decline`, { method: "POST" }, "Solicitud rechazada.");
+  const cancelFriend = (id) => friendAction(`/api/friends/requests/${id}`, { method: "DELETE" }, "Solicitud retirada.");
+  const unblockFriend = (account) => friendAction(`/api/friends/${account.id}/block`, { method: "DELETE" }, `${account.display_name} ya no está bloqueado.`);
+
+  async function removeFriend(account) {
+    if (!window.confirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`)) return;
+    await friendAction(`/api/friends/${account.id}`, { method: "DELETE" }, `${account.display_name} ya no es tu amigo.`);
+  }
+
+  async function blockFriend(account) {
+    if (!window.confirm(`¿Bloquear a ${account.display_name}? No podréis enviaros solicitudes ni ver las playlists compartidas de la otra persona.`)) return;
+    await friendAction(`/api/friends/${account.id}/block`, { method: "POST" }, `${account.display_name} está bloqueado.`);
   }
 
   async function loadTracks() {
@@ -860,6 +927,21 @@
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ role: share.role === "editor" ? "viewer" : "editor" })
+      });
+      playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
+    } catch (cause) {
+      shareError = cause.message;
+    }
+  }
+
+  async function sharePlaylistWithFriend(friend) {
+    if (!sharePanelPlaylistId) return;
+    shareError = "";
+    try {
+      await api(`/api/playlists/${sharePanelPlaylistId}/shares/friends/${friend.user.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: shareRole })
       });
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
@@ -1820,6 +1902,17 @@
           onChangeFederationMode={changeFederationMode}
           onAddFederationInstance={addFederationInstance}
           onRemoveFederationInstance={removeFederationInstance}
+          {friends}
+          {friendsBusy}
+          {friendsStatus}
+          bind:friendUsername
+          onSendFriendRequest={sendFriendRequest}
+          onAcceptFriend={acceptFriend}
+          onDeclineFriend={declineFriend}
+          onCancelFriend={cancelFriend}
+          onRemoveFriend={removeFriend}
+          onBlockFriend={blockFriend}
+          onUnblockFriend={unblockFriend}
           onDownloadBackup={downloadBackup}
           onRestoreBackup={restoreBackup}
           onExportHistory={exportListeningHistory}
@@ -2078,6 +2171,8 @@
       onShare={sharePlaylist}
       onUpdateRole={updateShareRole}
       onUnshare={unsharePlaylist}
+      friends={friends?.friends ?? []}
+      onShareFriend={sharePlaylistWithFriend}
     />
   {/if}
   {#if showUploadPlaylistPicker}

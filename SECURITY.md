@@ -41,6 +41,7 @@ The music catalog is shared within an Auralith instance: authenticated guest acc
 - Media URLs carry an HMAC signature bound to the user ID and an expiry instead of a session token. Rotating `AURALITH_MEDIA_SECRET` invalidates outstanding links, and a copied link stays usable until it expires.
 - The application-level limits cannot replace provider-level DDoS protection or reverse-proxy body-size limits.
 - No antivirus scan is performed. Format checks and streaming do not prove that media is harmless.
+- Local friends require an accepted request in both directions and are instance-local. Friendship grants no library, track or playlist access: playlists are still shared one at a time through the existing share rows, and blocking an account only refuses new requests and hides the pair from each other.
 - Federation is a foundation only: instance identity, discovery, pairing and signed requests exist behind `AURALITH_FEDERATION_ENABLED` (off by default). Remote friends, remote libraries, remote-media authorization, Google Drive/Dropbox archival storage, and automatic media replication are not implemented. Being paired never grants access to a library; every future remote resource must check its own permissions.
 
 ## Dependency and release verification

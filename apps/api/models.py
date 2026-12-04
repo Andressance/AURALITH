@@ -101,6 +101,31 @@ class PlaylistShare(Base):
     saved = Column(Boolean, nullable=False, default=True)
 
 
+class Friendship(Base):
+    """A local friendship: a pending request, an accepted pair, or a block.
+
+    ``requester_id`` is whoever asked (or blocked); ``addressee_id`` is who
+    answers. Blocked rows point from the blocker to the blocked account.
+    """
+
+    __tablename__ = "friendships"
+    __table_args__ = (
+        UniqueConstraint("requester_id", "addressee_id", name="uq_friendship_direction"),
+    )
+    id = Column(Integer, primary_key=True)
+    requester_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    addressee_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    # pending: waiting for the addressee; accepted: mutual friends;
+    # blocked: the requester blocked the addressee.
+    status = Column(String(16), nullable=False, default="pending")
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    responded_at = Column(DateTime, nullable=True)
+
+
 class Jam(Base):
     __tablename__ = "jams"
 

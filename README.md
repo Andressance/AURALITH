@@ -66,7 +66,7 @@ The backend is not coupled to Supabase or to a local installation:
 - ZIP backup and SQLite restore
 - Docker Compose deployment
 
-This is the complete V1 feature set. V1.5 (local friends) is not implemented. V2 federation has started: instance identity, discovery, pairing and signed requests work behind `AURALITH_FEDERATION_ENABLED` (off by default), but remote friends and remote libraries are not there yet.
+This is the complete V1 feature set. V1.5 local friends are implemented: requests, acceptance, removal, blocking and sharing playlists with friends through the existing playlist shares. V2 federation has started: instance identity, discovery, pairing and signed requests work behind `AURALITH_FEDERATION_ENABLED` (off by default), but remote friends and remote libraries are not there yet.
 
 ### Neon database and storage
 
@@ -1103,22 +1103,18 @@ El código es la única llave, igual que el enlace de una invitación: quien lo 
 
 # 18. Sistema de amigos — V1.5
 
-Como primera aproximación a las funcionalidades sociales, se podrá implementar un sistema de amigos local.
-
-Los usuarios pertenecerán a la misma instancia.
+El sistema de amigos local está implementado: todos los usuarios pertenecen a la misma instancia y la amistad es opt-in en ambos sentidos.
 
 ## Funcionalidades
 
-- Buscar usuarios de la instancia.
-- Enviar solicitud de amistad.
-- Aceptar solicitud.
-- Rechazar solicitud.
-- Eliminar amigo.
-- Bloquear usuario.
-- Ver perfiles configurados como visibles.
-- Compartir playlists.
+- Enviar solicitud de amistad por nombre de usuario exacto.
+- Aceptar o rechazar una solicitud recibida.
+- Cancelar una solicitud enviada.
+- Eliminar un amigo.
+- Bloquear y desbloquear a otro usuario; mientras está bloqueado no puede enviar solicitudes.
+- Compartir playlists con amigos, reutilizando los shares con rol de solo lectura o editor que ya existían.
 
-Esta funcionalidad no será un requisito para tener una V1 funcional.
+Ser amigo no da acceso a la biblioteca, a las canciones ni a las playlists de nadie: cada playlist se sigue compartiendo una a una y se puede revocar. La búsqueda de usuarios y los perfiles públicos no están implementados.
 
 ---
 

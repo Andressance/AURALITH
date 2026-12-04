@@ -30,6 +30,17 @@
   export let onChangeFederationMode = () => {};
   export let onAddFederationInstance = () => {};
   export let onRemoveFederationInstance = () => {};
+  export let friends = null;
+  export let friendsBusy = false;
+  export let friendsStatus = "";
+  export let friendUsername = "";
+  export let onSendFriendRequest = () => {};
+  export let onAcceptFriend = () => {};
+  export let onDeclineFriend = () => {};
+  export let onCancelFriend = () => {};
+  export let onRemoveFriend = () => {};
+  export let onBlockFriend = () => {};
+  export let onUnblockFriend = () => {};
   export let onLogout;
   export let onCreateInvitation;
   export let onCopyInvitation;
@@ -218,6 +229,95 @@
         {/if}
         {#if federationStatus}
           <p class="history-status" role="status">{federationStatus}</p>
+        {/if}
+      </div>
+    </section>
+  {/if}
+  {#if friends}
+    <section class="profile-account-actions">
+      <div>
+        <span>Amigos</span>
+        <p>Añade a otras personas de esta instancia. Ser amigo solo sirve para compartir playlists contigo: nunca da acceso a tu biblioteca ni a tus canciones.</p>
+      </div>
+      <div class="friends-panel">
+        <form
+          class="federation-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            onSendFriendRequest();
+          }}
+        >
+          <input
+            bind:value={friendUsername}
+            placeholder="@usuario"
+            aria-label="Usuario para añadir como amigo"
+            maxlength="63"
+          />
+          <button type="submit" disabled={friendsBusy || !friendUsername.trim()}>Enviar solicitud</button>
+        </form>
+        {#if friends.incoming.length}
+          <p class="friends-label">Solicitudes recibidas</p>
+          {#each friends.incoming as request (request.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{request.user.display_name}</strong>
+                <span>@{request.user.username}</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onAcceptFriend(request.request_id)} disabled={friendsBusy}>Aceptar</button>
+                <button type="button" onclick={() => onDeclineFriend(request.request_id)} disabled={friendsBusy}>Rechazar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.friends.length}
+          <p class="friends-label">Tus amigos</p>
+          {#each friends.friends as friend (friend.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{friend.user.display_name}</strong>
+                <span>@{friend.user.username}</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onBlockFriend(friend.user)} disabled={friendsBusy}>Bloquear</button>
+                <button type="button" onclick={() => onRemoveFriend(friend.user)} disabled={friendsBusy}>Quitar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.outgoing.length}
+          <p class="friends-label">Solicitudes enviadas</p>
+          {#each friends.outgoing as request (request.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{request.user.display_name}</strong>
+                <span>@{request.user.username} · pendiente</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onCancelFriend(request.request_id)} disabled={friendsBusy}>Cancelar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.blocked.length}
+          <p class="friends-label">Bloqueados</p>
+          {#each friends.blocked as blocked (blocked.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{blocked.user.display_name}</strong>
+                <span>@{blocked.user.username}</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onUnblockFriend(blocked.user)} disabled={friendsBusy}>Desbloquear</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if !friends.friends.length && !friends.incoming.length && !friends.outgoing.length && !friends.blocked.length}
+          <p class="history-status">Todavía no tienes amigos. Escribe un usuario para enviarle una solicitud.</p>
+        {/if}
+        {#if friendsStatus}
+          <p class="history-status" role="status">{friendsStatus}</p>
         {/if}
       </div>
     </section>
