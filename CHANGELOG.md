@@ -20,6 +20,22 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Pairing is symmetric: adding an instance by URL stores both sides in one step. The
+  initiator generates the secret and sends it with a proof, the receiver checks that
+  URL against its own discovery document and refuses a claimed id that does not match,
+  then signs a request back, so no secret is copied by hand. The manual paste is kept
+  as a fallback for an older or unreachable peer, and `AURALITH_PUBLIC_URL` says which
+  URL this instance advertises. Removing a pair is propagated, so the other side
+  forgets this instance too.
+- Federation protocol version 2, announced in `/.well-known/auralith` together with
+  `symmetric-pairing` and `signed-unpair`: a peer running only version 1 is now refused
+  instead of ending up with a one-sided pair it cannot remove from the other side.
+- A federation suite with two real instances (`tests/test_federation_live.py`): two
+  uvicorn processes with separate databases and storage on loopback, so pairing,
+  signatures, replay refusal, private instances and unpairing are tested over real
+  sockets. It never touches a deployment; `AURALITH_FEDERATION_LIVE=0` skips it, and
+  the loopback allowance only applies to a development instance that lists the exact
+  origins.
 - Local friends: send, accept, decline and cancel requests by username, remove a friend
   and block or unblock an account. A blocked account cannot send new requests back, and
   blocking revokes every playlist share between the pair in both directions, and neither

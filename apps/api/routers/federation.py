@@ -9,17 +9,19 @@ A private instance (the default) exposes nothing: its discovery endpoint answers
 """
 
 import logging
+import secrets
+import time
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
-from apps.api.core.security import SlidingWindowRateLimiter
+from apps.api.core.security import SlidingWindowRateLimiter, get_client_ip
 from apps.api.deps import current_user, db_session, require_owner
-from apps.api.infrastructure.federation import discovery, identity, signing
+from apps.api.infrastructure.federation import client, discovery, identity, signing
 from apps.api.instance_settings import set_setting
 from apps.api.models import FederationNonce, RemoteInstance, User, normalize_utc
 
@@ -33,6 +35,16 @@ verified_rate_limiter = SlidingWindowRateLimiter()
 VERIFY_LIMIT = 60
 VERIFY_WINDOW_SECONDS = 60
 
+# Pairing is the only unauthenticated call, and it stores a row: it is limited per
+# client address and the table has a ceiling, so a stranger cannot fill it.
+pair_rate_limiter = SlidingWindowRateLimiter()
+PAIR_LIMIT = 10
+PAIR_WINDOW_SECONDS = 60
+MAX_REMOTE_INSTANCES = 100
+PAIR_PATH = "/api/federation/pair"
+UNPAIR_PATH = "/api/federation/unpair"
+VERIFY_PATH = "/api/federation/verify"
+
 
 class InstancePayload(BaseModel):
     url: str = Field(min_length=8, max_length=255)
@@ -40,6 +52,23 @@ class InstancePayload(BaseModel):
         default=None,
         min_length=identity.MIN_SECRET_LENGTH,
         max_length=128,
+    )
+    # Skip the one-step exchange and keep the secret to paste by hand.
+    manual: bool = False
+
+
+class PairPayload(BaseModel):
+    """What an instance sends to be stored by the other side in one step."""
+
+    instance_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    base_url: str = Field(min_length=8, max_length=255)
+    name: str | None = Field(default=None, max_length=identity.NAME_LIMIT)
+    secret: str = Field(min_length=signing.MIN_PAIRING_SECRET_LENGTH, max_length=128)
+    timestamp: int
+    nonce: str = Field(min_length=16, max_length=64)
+    proof: str = Field(
+        min_length=signing.SIGNATURE_HEX_LENGTH,
+        max_length=signing.SIGNATURE_HEX_LENGTH,
     )
 
 
@@ -89,6 +118,75 @@ def _find(db: Session, instance_id: str) -> RemoteInstance | None:
     return db.scalar(
         select(RemoteInstance).where(RemoteInstance.instance_id == instance_id)
     )
+
+
+def _pair_symmetric(db: Session, remote: RemoteInstance, request: Request) -> dict:
+    """Store this instance on the peer in one step, instead of pasting a secret twice.
+
+    The initiator generates the secret, stores it here and sends it to the other
+    instance inside a TLS request together with a proof. The receiver checks that
+    URL against its own discovery document, so it cannot be told to pair with a
+    third instance's id, and then proves itself back with a signed request. If the
+    peer is unreachable or older, the caller falls back to the manual secret.
+    """
+    if not remote.secret:
+        return {"mode": "manual", "paired": False, "detail": "No shared secret yet"}
+    try:
+        base_url = discovery.normalize_base_url(identity.public_base_url(request))
+    except discovery.DiscoveryError as error:
+        return {
+            "mode": "manual",
+            "paired": False,
+            "detail": f"Set {identity.PUBLIC_URL_ENV} to this instance's public URL: {error}",
+        }
+    own_id = identity.instance_id(db)
+    timestamp = int(time.time())
+    nonce = secrets.token_urlsafe(signing.NONCE_BYTES)
+    payload = {
+        "instance_id": own_id,
+        "base_url": base_url,
+        "name": identity.instance_name(),
+        "secret": remote.secret,
+        "timestamp": timestamp,
+        "nonce": nonce,
+        "proof": signing.pairing_proof(remote.secret, own_id, base_url, timestamp, nonce),
+    }
+    try:
+        status, body = client.post_json(remote.base_url, PAIR_PATH, payload)
+    except client.FederationClientError as error:
+        return {
+            "mode": "manual",
+            "paired": False,
+            "detail": f"The other instance did not answer: {error}",
+        }
+    if status != 201 or not body.get("verified"):
+        return {
+            "mode": "symmetric",
+            "paired": False,
+            "detail": str(body.get("detail") or f"The other instance answered HTTP {status}"),
+        }
+    remote.status = "paired"
+    remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.commit()
+    logger.info("Symmetric pairing completed with instance %s", remote.instance_id)
+    return {"mode": "symmetric", "paired": True}
+
+
+def _notify_unpair(db: Session, remote: RemoteInstance) -> bool:
+    """Tell a peer this instance forgot it, so the pair ends on both sides."""
+    if not remote.secret:
+        return False
+    try:
+        status, _ = client.post_signed(
+            remote.base_url,
+            UNPAIR_PATH,
+            {},
+            remote.secret,
+            identity.instance_id(db),
+        )
+    except client.FederationClientError:
+        return False
+    return status == 200
 
 
 @router.get("/.well-known/auralith")
@@ -144,6 +242,7 @@ def update_federation_settings(
 @router.post("/api/federation/instances", status_code=201)
 def add_instance(
     payload: InstancePayload,
+    request: Request,
     db: Annotated[Session, Depends(db_session)],
     user: Annotated[User, Depends(current_user)],
 ):
@@ -185,11 +284,21 @@ def add_instance(
     db.commit()
     db.refresh(remote)
 
+    pairing = None
+    if remote.secret and not payload.manual:
+        pairing = _pair_symmetric(db, remote, request)
+
     body = _serialize(remote)
-    body["secret_created"] = created_secret is not None
-    if created_secret:
-        # Shown once. The other owner pastes it there; the sender keeps the copy
-        # already stored here, so it never has to be returned again.
+    body["pairing"] = pairing or {
+        "mode": "manual",
+        "paired": False,
+        "detail": "Send this secret to the other instance's owner",
+    }
+    # A secret is only shown when the owner still has to paste it somewhere: with
+    # a symmetric pairing both sides already stored it.
+    manual_secret = bool(created_secret and not (pairing and pairing.get("paired")))
+    body["secret_created"] = manual_secret
+    if manual_secret:
         body["secret"] = created_secret
         body["note"] = (
             "Give this secret to the other instance's owner: it is not shown again. "
@@ -204,26 +313,124 @@ def remove_instance(
     db: Annotated[Session, Depends(db_session)],
     user: Annotated[User, Depends(current_user)],
 ):
+    """Forget an instance, and ask it to forget this one too."""
     require_owner(user)
     remote = _find(db, instance_id)
     if remote is None:
         raise HTTPException(status_code=404, detail="Unknown instance")
+    peer_notified = _notify_unpair(db, remote)
     db.delete(remote)
     db.execute(delete(FederationNonce).where(FederationNonce.instance_id == instance_id))
     db.commit()
-    return {"removed": instance_id}
+    logger.info("Removed instance %s (peer notified: %s)", instance_id, peer_notified)
+    return {"removed": instance_id, "peer_notified": peer_notified}
 
 
-@router.post("/api/federation/verify")
-async def verify_instance(
+@router.post(PAIR_PATH, status_code=201)
+def pair_from_peer(
+    payload: PairPayload,
     request: Request,
     db: Annotated[Session, Depends(db_session)],
-    instance: Annotated[str | None, Header(alias=signing.INSTANCE_HEADER)] = None,
-    timestamp: Annotated[str | None, Header(alias=signing.TIMESTAMP_HEADER)] = None,
-    nonce: Annotated[str | None, Header(alias=signing.NONCE_HEADER)] = None,
-    signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
 ):
-    """Prove a paired instance, refusing stale signatures and replayed nonces."""
+    """Accept an instance that pairs in one step, proving it holds the secret.
+
+    Pairing only exchanges identity and a signing secret: it grants no access to
+    anything, and every resource still checks its own permissions. The caller is
+    checked against its own discovery document, so it cannot claim another
+    instance's id, and the proof binds the secret to that id and URL. It is
+    unauthenticated by nature (there is no shared secret yet), so it is rate
+    limited per client address and the table has a ceiling.
+    """
+    _require_enabled(db)
+    retry_after = pair_rate_limiter.check(
+        f"federation-pair:{get_client_ip(request)}",
+        limit=PAIR_LIMIT,
+        window_seconds=PAIR_WINDOW_SECONDS,
+    )
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many pairing requests",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        found = discovery.fetch_identity(payload.base_url)
+    except discovery.DiscoveryError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if found["instance_id"] != payload.instance_id:
+        raise HTTPException(
+            status_code=400,
+            detail="The instance at that URL is not the one that sent this request",
+        )
+    own_id = identity.instance_id(db)
+    if found["instance_id"] == own_id:
+        raise HTTPException(status_code=400, detail="That URL is this same instance")
+    try:
+        signing.verify_pairing_proof(
+            payload.secret,
+            payload.instance_id,
+            found["base_url"],
+            payload.timestamp,
+            payload.nonce,
+            payload.proof,
+        )
+    except signing.FederationAuthError as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
+
+    remote = _find(db, payload.instance_id)
+    if remote is None:
+        count = db.scalar(select(func.count()).select_from(RemoteInstance)) or 0
+        if count >= MAX_REMOTE_INSTANCES:
+            raise HTTPException(
+                status_code=429,
+                detail="This instance is already paired with too many others",
+            )
+        remote = RemoteInstance(instance_id=found["instance_id"], base_url=found["base_url"])
+        db.add(remote)
+    remote.base_url = found["base_url"]
+    remote.name = found["name"] or payload.name
+    remote.secret = payload.secret
+    remote.status = "discovered"
+    db.commit()
+    db.refresh(remote)
+
+    # Prove this instance back with a signed request: the initiator finishes its
+    # side when that call arrives, so the pair is symmetric with no paste.
+    verified = False
+    detail = ""
+    try:
+        status, body = client.post_signed(
+            found["base_url"], VERIFY_PATH, {}, payload.secret, own_id
+        )
+    except client.FederationClientError as error:
+        detail = f"The initiating instance did not answer: {error}"
+    else:
+        if status == 200:
+            remote.status = "paired"
+            remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+            verified = True
+        else:
+            detail = str(body.get("detail") or f"The initiating instance answered HTTP {status}")
+
+    logger.info("Accepted pairing from %s (verified: %s)", remote.instance_id, verified)
+    return {
+        "instance_id": remote.instance_id,
+        "status": remote.status,
+        "verified": verified,
+        "detail": detail or None,
+    }
+
+
+async def _authenticated_sender(
+    db: Session,
+    request: Request,
+    instance: str | None,
+    timestamp: str | None,
+    nonce: str | None,
+    signature: str | None,
+) -> RemoteInstance:
+    """Check a signed request and return the peer that sent it."""
     _require_enabled(db)
     sender = (instance or "").strip()
     if not sender:
@@ -256,7 +463,22 @@ async def verify_instance(
         raise HTTPException(status_code=401, detail=str(error)) from error
     if not signing.remember_nonce(db, sender, accepted_nonce):
         raise HTTPException(status_code=409, detail="Replayed request")
+    return remote
 
+
+@router.post(VERIFY_PATH)
+async def verify_instance(
+    request: Request,
+    db: Annotated[Session, Depends(db_session)],
+    instance: Annotated[str | None, Header(alias=signing.INSTANCE_HEADER)] = None,
+    timestamp: Annotated[str | None, Header(alias=signing.TIMESTAMP_HEADER)] = None,
+    nonce: Annotated[str | None, Header(alias=signing.NONCE_HEADER)] = None,
+    signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
+):
+    """Prove a paired instance, refusing stale signatures and replayed nonces."""
+    remote = await _authenticated_sender(
+        db, request, instance, timestamp, nonce, signature
+    )
     remote.status = "paired"
     remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
@@ -266,3 +488,24 @@ async def verify_instance(
         "name": identity.instance_name(),
         "protocol": identity.PROTOCOL_VERSION,
     }
+
+
+@router.post(UNPAIR_PATH)
+async def unpair_instance(
+    request: Request,
+    db: Annotated[Session, Depends(db_session)],
+    instance: Annotated[str | None, Header(alias=signing.INSTANCE_HEADER)] = None,
+    timestamp: Annotated[str | None, Header(alias=signing.TIMESTAMP_HEADER)] = None,
+    nonce: Annotated[str | None, Header(alias=signing.NONCE_HEADER)] = None,
+    signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
+):
+    """A signed peer ends the pair; both sides forget each other."""
+    remote = await _authenticated_sender(
+        db, request, instance, timestamp, nonce, signature
+    )
+    sender = remote.instance_id
+    db.delete(remote)
+    db.execute(delete(FederationNonce).where(FederationNonce.instance_id == sender))
+    db.commit()
+    logger.info("Instance %s ended the pairing", sender)
+    return {"unpaired": sender}

@@ -105,11 +105,13 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["protocol"] == 1
+    assert payload["protocol"] == identity.PROTOCOL_VERSION == 2
     assert payload["federation"] is True
     assert len(payload["instance_id"]) == 32
     assert payload["discovery"] == "/.well-known/auralith"
     assert "signed-requests" in payload["features"]
+    assert "symmetric-pairing" in payload["features"]
+    assert "signed-unpair" in payload["features"]
     assert "secret" not in response.text.lower()
 
 
@@ -367,3 +369,73 @@ def test_the_instance_identity_is_stable():
         assert identity.instance_id(db) == first
         assert len(first) == 32
         assert len(identity.instance_secret(db)) >= identity.MIN_SECRET_LENGTH
+
+
+def test_the_pairing_proof_binds_the_instance_the_url_and_the_time():
+    secret = "p" * 40
+    now = 1_800_000_000
+    nonce = "n" * 20
+    proof = signing.pairing_proof(secret, "peer-1", "https://peer.example", now, nonce)
+
+    signing.verify_pairing_proof(
+        secret, "peer-1", "https://peer.example", now, nonce, proof, now=now
+    )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_pairing_proof(
+            secret, "peer-2", "https://peer.example", now, nonce, proof, now=now
+        )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_pairing_proof(
+            secret, "peer-1", "https://other.example", now, nonce, proof, now=now
+        )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_pairing_proof(
+            secret,
+            "peer-1",
+            "https://peer.example",
+            now - signing.MAX_SKEW_SECONDS - 1,
+            nonce,
+            proof,
+            now=now,
+        )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_pairing_proof(
+            secret, "peer-1", "https://peer.example", now, nonce, "0" * 64, now=now
+        )
+    with pytest.raises(signing.FederationAuthError):
+        signing.verify_pairing_proof(
+            "short", "peer-1", "https://peer.example", now, nonce, proof, now=now
+        )
+
+
+def test_loopback_is_refused_without_the_test_flag(monkeypatch):
+    monkeypatch.setenv("AURALITH_ENV", "development")
+    monkeypatch.delenv(discovery.TEST_LOOPBACK_ENV, raising=False)
+    monkeypatch.delenv(discovery.TEST_HOSTS_ENV, raising=False)
+
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.normalize_base_url("http://127.0.0.1:8123")
+
+
+def test_loopback_is_refused_outside_a_development_instance(monkeypatch):
+    monkeypatch.setenv("AURALITH_ENV", "production")
+    monkeypatch.setenv(discovery.TEST_LOOPBACK_ENV, "true")
+    monkeypatch.setenv(discovery.TEST_HOSTS_ENV, "127.0.0.1:8123")
+
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.normalize_base_url("http://127.0.0.1:8123")
+
+
+def test_only_a_listed_loopback_origin_is_allowed_in_development(monkeypatch):
+    monkeypatch.setenv("AURALITH_ENV", "development")
+    monkeypatch.setenv(discovery.TEST_LOOPBACK_ENV, "true")
+    monkeypatch.setenv(discovery.TEST_HOSTS_ENV, "127.0.0.1:8123")
+
+    assert discovery.normalize_base_url("http://127.0.0.1:8123") == "http://127.0.0.1:8123"
+    with pytest.raises(discovery.DiscoveryError):
+        discovery.normalize_base_url("http://127.0.0.1:9999")
+    # HTTPS stays normal for any host here; only the resolved address is vetted.
+    assert (
+        discovery.normalize_base_url("https://music.example:8123")
+        == "https://music.example:8123"
+    )

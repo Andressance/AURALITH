@@ -12,7 +12,13 @@ import pytest
 @pytest.fixture(autouse=True)
 def reset_request_rate_limiter():
     # Imported here so each test module sets its environment before the app loads.
-    from apps.api.app import request_rate_limiter
+    # Modules that start their own servers (the federation suite) never use this
+    # in-process app, which may have no database schema at all.
+    try:
+        from apps.api.app import request_rate_limiter
+    except RuntimeError:
+        yield
+        return
 
     request_rate_limiter.attempts.clear()
     yield

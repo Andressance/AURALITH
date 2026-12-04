@@ -8,6 +8,7 @@ rejected instead of fetched.
 
 import ipaddress
 import json
+import os
 import socket
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -23,8 +24,42 @@ INSTANCE_ID_MAX = 64
 NAME_LIMIT = 120
 
 
+TEST_LOOPBACK_ENV = "AURALITH_FEDERATION_TEST_LOOPBACK"
+TEST_HOSTS_ENV = "AURALITH_FEDERATION_TEST_HOSTS"
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
 class DiscoveryError(Exception):
     """The remote URL is unsupported, unreachable or not an Auralith instance."""
+
+
+def test_hosts() -> set[str]:
+    """Loopback origins a test explicitly listed, and nothing else.
+
+    Federation refuses plain HTTP and private addresses so an instance cannot be
+    turned into an SSRF proxy. The two-instance suite runs on loopback, so it can
+    opt in to exact ``host:port`` origins. The flag is ignored outside a
+    development instance and when no hosts are listed, so production behaviour is
+    unchanged.
+    """
+    if os.getenv("AURALITH_ENV", "production").strip().lower() != "development":
+        return set()
+    enabled = os.getenv(TEST_LOOPBACK_ENV, "false").strip().lower()
+    if enabled not in {"1", "true", "yes"}:
+        return set()
+    raw = os.getenv(TEST_HOSTS_ENV, "")
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def is_test_origin(parsed) -> bool:
+    """True only for a loopback origin that a development instance listed."""
+    if (parsed.hostname or "").lower() not in LOOPBACK_HOSTS:
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return f"{(parsed.hostname or '').lower()}:{port}" in test_hosts()
 
 
 def normalize_base_url(raw: str) -> str:
@@ -32,17 +67,23 @@ def normalize_base_url(raw: str) -> str:
     if not text:
         raise DiscoveryError("An instance URL is required")
     parsed = urlparse(text)
-    if parsed.scheme.lower() != "https":
-        raise DiscoveryError("Instance URLs must use HTTPS")
+    scheme = parsed.scheme.lower()
+    try:
+        port_number = parsed.port
+    except ValueError as error:
+        raise DiscoveryError("Instance URL has an invalid port") from error
     if not parsed.hostname:
         raise DiscoveryError("Instance URL has no host")
     if parsed.username or parsed.password:
         raise DiscoveryError("Instance URL must not include credentials")
     if parsed.query or parsed.fragment:
         raise DiscoveryError("Instance URL must not include a query or fragment")
+    if scheme != "https" and not (scheme == "http" and is_test_origin(parsed)):
+        raise DiscoveryError("Instance URLs must use HTTPS")
     host = parsed.hostname.lower()
-    port = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
-    return f"https://{host}{port}{parsed.path.rstrip('/')}"
+    default_port = 443 if scheme == "https" else 80
+    port = f":{port_number}" if port_number and port_number != default_port else ""
+    return f"{scheme}://{host}{port}{parsed.path.rstrip('/')}"
 
 
 def is_public_address(value: str) -> bool:
@@ -53,9 +94,12 @@ def is_public_address(value: str) -> bool:
     return address.is_global and not address.is_multicast
 
 
-def assert_public_host(hostname: str | None) -> None:
+def assert_public_host(hostname: str | None, test_origin: bool = False) -> None:
     if not hostname:
         raise DiscoveryError("Instance URL has no host")
+    if test_origin:
+        # A development instance explicitly listed this loopback origin.
+        return
     try:
         infos = socket.getaddrinfo(hostname, None)
     except OSError as error:
@@ -107,7 +151,8 @@ def validate_identity(payload, base_url: str) -> dict:
 def fetch_identity(raw_url: str) -> dict:
     """Read ``/.well-known/auralith`` from the instance at ``raw_url``."""
     base_url = normalize_base_url(raw_url)
-    assert_public_host(urlparse(base_url).hostname)
+    parsed = urlparse(base_url)
+    assert_public_host(parsed.hostname, test_origin=is_test_origin(parsed))
     request = Request(
         base_url + WELL_KNOWN_PATH,
         headers={"Accept": "application/json", "User-Agent": "Auralith-federation/1"},

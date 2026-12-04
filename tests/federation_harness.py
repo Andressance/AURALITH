@@ -1,0 +1,300 @@
+"""Two real Auralith instances on loopback, for federation end-to-end tests.
+
+Federation has to be proven between two servers, not two ``TestClient`` objects
+sharing one database, so this starts two uvicorn processes with their own data
+directory, SQLite database, storage, media secret and instance identity. Nothing
+leaves the machine and no deployment bandwidth is used.
+
+The instances run with ``AURALITH_ENV=development`` and the loopback test flags,
+which is the only configuration where plain HTTP to ``127.0.0.1:<port>`` is
+accepted; their URLs are listed host by host, so nothing else becomes reachable.
+"""
+
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+OWNER_USERNAME = "owner"
+OWNER_PASSWORD = "FederationLive12345!"
+START_TIMEOUT_SECONDS = 45
+LOG_TAIL_CHARS = 4000
+
+
+class HarnessError(RuntimeError):
+    """One of the two test instances did not start or did not answer."""
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _log_tail(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")[-LOG_TAIL_CHARS:]
+    except OSError:
+        return "(no server log)"
+
+
+def _apply_schema(env: dict[str, str]) -> None:
+    """Create this instance's database with the real migrations."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-c",
+            str(PROJECT_ROOT / "alembic.ini"),
+            "upgrade",
+            "head",
+        ],
+        cwd=PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise HarnessError(
+            "Could not migrate the test instance database:\n"
+            + (result.stderr or result.stdout)[-LOG_TAIL_CHARS:]
+        )
+
+
+def _wait_for_health(instance: "Instance") -> None:
+    deadline = time.monotonic() + START_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if instance.process.poll() is not None:
+            raise HarnessError(
+                f"{instance.name} exited with code {instance.process.returncode}:\n"
+                + _log_tail(instance.log_path)
+            )
+        try:
+            response = httpx.get(instance.base_url + "/api/health", timeout=1.0)
+        except httpx.HTTPError:
+            time.sleep(0.2)
+            continue
+        if response.status_code == 200:
+            return
+        time.sleep(0.2)
+    raise HarnessError(
+        f"{instance.name} did not become healthy in {START_TIMEOUT_SECONDS}s:\n"
+        + _log_tail(instance.log_path)
+    )
+
+
+@dataclass
+class Instance:
+    """One running Auralith server plus a client already signed in as its owner."""
+
+    name: str
+    port: int
+    base_url: str
+    data_dir: Path
+    log_path: Path
+    process: subprocess.Popen
+    client: httpx.Client
+    token: str = ""
+
+    @property
+    def api(self) -> httpx.Client:
+        return self.client
+
+    def get(self, path: str, **kwargs) -> httpx.Response:
+        return self.client.get(path, **kwargs)
+
+    def post(self, path: str, **kwargs) -> httpx.Response:
+        return self.client.post(path, **kwargs)
+
+    def delete(self, path: str, **kwargs) -> httpx.Response:
+        return self.client.delete(path, **kwargs)
+
+    @property
+    def instance_id(self) -> str:
+        return str(self.get("/api/federation").json()["instance_id"])
+
+    def remote_secret(self, instance_id: str) -> str:
+        """The shared secret this instance stored for a peer, read from its own DB."""
+        database = self.data_dir / "instance.db"
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+            row = connection.execute(
+                "SELECT secret FROM remote_instances WHERE instance_id = ?",
+                (instance_id,),
+            ).fetchone()
+        if not row or not row[0]:
+            raise HarnessError(f"{self.name} has no secret for instance {instance_id}")
+        return str(row[0])
+
+
+class Cluster:
+    """Two instances that can discover and pair with each other."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.instances: list[Instance] = []
+
+    def __enter__(self) -> "Cluster":
+        self.start()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        first, second = free_port(), free_port()
+        while second == first:
+            second = free_port()
+        ports = {"alpha": first, "bravo": second}
+        hosts = ",".join(f"127.0.0.1:{port}" for port in ports.values())
+        for name, port in ports.items():
+            self.instances.append(self._start_instance(name, port, hosts))
+
+    def _environment(self, name: str, port: int, hosts: str) -> tuple[dict, Path, Path]:
+        data_dir = self.root / name
+        data_dir.mkdir(parents=True, exist_ok=True)
+        base_url = f"http://127.0.0.1:{port}"
+        env = os.environ.copy()
+        for stale in ("AURALITH_STORAGE_PROVIDERS", "AURALITH_DB_STANDBY_URL"):
+            env.pop(stale, None)
+        env.update(
+            {
+                "AURALITH_ENV": "development",
+                "AURALITH_DATA_DIR": str(data_dir),
+                "AURALITH_STORAGE_DIR": str(data_dir / "music"),
+                "AURALITH_DB_URL": f"sqlite:///{data_dir / 'instance.db'}",
+                "AURALITH_DB_MIRROR_INTERVAL_SECONDS": "0",
+                "AURALITH_STORAGE_PROVIDER": "local",
+                "AURALITH_OWNER_USERNAME": OWNER_USERNAME,
+                "AURALITH_OWNER_PASSWORD": OWNER_PASSWORD,
+                "AURALITH_RESET_OWNER_PASSWORD": "false",
+                "AURALITH_FEDERATION_ENABLED": "true",
+                "AURALITH_FEDERATION_TEST_LOOPBACK": "true",
+                "AURALITH_FEDERATION_TEST_HOSTS": hosts,
+                "AURALITH_PUBLIC_URL": base_url,
+                "AURALITH_INSTANCE_NAME": f"Auralith {name}",
+                "AURALITH_MEDIA_SECRET": secrets.token_urlsafe(48),
+                "AURALITH_COOKIE_SECURE": "false",
+                "AURALITH_ALLOW_INSECURE_COOKIES": "true",
+                "AURALITH_COOKIE_SAMESITE": "lax",
+                "AURALITH_ALLOW_VERCEL_ORIGINS": "false",
+                "AURALITH_CORS_ORIGINS": base_url,
+            }
+        )
+        return env, data_dir, data_dir / "server.log"
+
+    def _start_instance(self, name: str, port: int, hosts: str) -> Instance:
+        env, data_dir, log_path = self._environment(name, port, hosts)
+        _apply_schema(env)
+        log_file = log_path.open("w")
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "apps.api.app:app",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--log-level",
+                "warning",
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        instance = Instance(
+            name=name,
+            port=port,
+            base_url=f"http://127.0.0.1:{port}",
+            data_dir=data_dir,
+            log_path=log_path,
+            process=process,
+            client=httpx.Client(
+                base_url=f"http://127.0.0.1:{port}",
+                timeout=10.0,
+                follow_redirects=False,
+            ),
+        )
+        try:
+            _wait_for_health(instance)
+            self._login(instance)
+        except Exception:
+            self._stop_process(instance)
+            raise
+        return instance
+
+    @staticmethod
+    def _login(instance: Instance) -> None:
+        response = instance.client.post(
+            "/api/auth/login",
+            json={"username": OWNER_USERNAME, "password": OWNER_PASSWORD},
+        )
+        if response.status_code != 200:
+            raise HarnessError(
+                f"Could not sign in to {instance.name}: HTTP {response.status_code} "
+                f"{response.text[:500]}"
+            )
+        instance.token = str(response.json()["token"])
+        instance.client.headers["Authorization"] = f"Bearer {instance.token}"
+
+    def reset(self) -> None:
+        """Federated mode and no peers, whatever a previous test left behind."""
+        for instance in self.instances:
+            try:
+                instance.post("/api/federation/settings", json={"mode": "federated"})
+                for remote in instance.get("/api/federation").json()["instances"]:
+                    instance.delete(f"/api/federation/instances/{remote['instance_id']}")
+            except (httpx.HTTPError, KeyError, ValueError):
+                # A test that stopped an instance on purpose: nothing to clean.
+                continue
+
+    @staticmethod
+    def _stop_process(instance: Instance) -> None:
+        if instance.process.poll() is None:
+            instance.process.terminate()
+            try:
+                instance.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                instance.process.kill()
+                instance.process.wait(timeout=10)
+        instance.client.close()
+
+    def stop(self) -> None:
+        for instance in self.instances:
+            self._stop_process(instance)
+        self.instances.clear()
+
+
+def signed_post(
+    instance: Instance,
+    path: str,
+    secret: str,
+    sender_id: str,
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """POST to an instance with federation headers, as a peer would."""
+    from apps.api.infrastructure.federation import signing
+
+    body = json.dumps(payload or {}).encode("utf-8")
+    if headers is None:
+        headers = signing.signature_headers(secret, sender_id, "POST", path, body)
+    return instance.client.post(
+        path,
+        content=body,
+        headers={**headers, "Content-Type": "application/json"},
+    )

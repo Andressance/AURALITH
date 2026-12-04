@@ -28,7 +28,9 @@ INSTANCE_SECRET_KEY = "federation_secret"
 FEDERATION_MODE_KEY = "federation_mode"
 
 # Bumped only when a change cannot be read by the previous protocol.
-PROTOCOL_VERSION = 1
+# 2 adds the signed unpair request, so a peer has to know it before a removal
+# can be propagated instead of silently leaving a one-sided pair behind.
+PROTOCOL_VERSION = 2
 
 MODE_PRIVATE = "private"
 MODE_FEDERATED = "federated"
@@ -38,6 +40,10 @@ SECRET_BYTES = 32
 MIN_SECRET_LENGTH = 32
 NAME_LIMIT = 120
 DEFAULT_NAME = "Auralith"
+# The URL other instances should use to reach this one. Behind a proxy the
+# request scheme and host are not always what the peer can reach, so this is
+# explicit in production; without it the request origin is used.
+PUBLIC_URL_ENV = "AURALITH_PUBLIC_URL"
 
 
 def default_mode() -> str:
@@ -63,6 +69,14 @@ def instance_name() -> str:
 def new_shared_secret() -> str:
     """A secret to hand to another instance's owner when pairing."""
     return secrets.token_urlsafe(SECRET_BYTES)
+
+
+def public_base_url(request) -> str:
+    """The URL this instance advertises when it initiates a pairing."""
+    configured = os.getenv(PUBLIC_URL_ENV, "").strip().rstrip("/")
+    if configured:
+        return configured
+    return str(request.base_url).rstrip("/")
 
 
 def _stored_or_new(db: "Session", key: str, make) -> str:
@@ -99,5 +113,14 @@ def public_identity(db: "Session") -> dict:
         "instance_id": instance_id(db),
         "name": instance_name(),
         "federation": enabled,
-        "features": ["signed-requests", "replay-protection"] if enabled else [],
+        "features": (
+            [
+                "signed-requests",
+                "replay-protection",
+                "symmetric-pairing",
+                "signed-unpair",
+            ]
+            if enabled
+            else []
+        ),
     }

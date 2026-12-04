@@ -781,7 +781,8 @@ La federación permitirá que usuarios de instancias distintas interactúen sin 
 
 - **Identidad**: un `instance_id` y un secreto de firma que se crean una vez y viven en `instance_settings`, así sobreviven a reinicios y despliegues. Se publica solo el id (y el nombre, `AURALITH_INSTANCE_NAME`) en `GET /.well-known/auralith`.
 - **Descubrimiento**: `POST /api/federation/instances` con `{"url": "https://otra-instancia"}` lee el `/.well-known/auralith` remoto. Solo se acepta HTTPS, sin credenciales ni query, sin seguir redirecciones y rechazando hosts que resuelvan a loopback, rangos privados, link-local (metadatos de nube) o reservados.
-- **Emparejamiento**: si no envías `secret`, la API genera uno y lo devuelve **una sola vez** con `secret_created: true`; el otro propietario lo pega en su instancia. El par queda en `discovered` hasta que la otra instancia firma su primera petición, momento en el que pasa a `paired`.
+- **Emparejamiento simétrico**: añades la instancia por URL y las dos quedan emparejadas en un paso, sin copiar secretos a mano. La que inicia genera el secreto, lo envía a `POST /api/federation/pair` con una prueba que lo liga a su id y a su URL pública, y la receptora comprueba contra el `/.well-known/auralith` de esa URL que el id no es de otra instancia y que la prueba es válida; después firma una petición de vuelta para confirmar su lado. `AURALITH_PUBLIC_URL` indica qué URL anuncia la instancia que inicia (detrás de un proxy conviene fijarla). Si la otra instancia es antigua o no responde, el emparejamiento cae al modo manual: `secret_created: true` y el secreto se enseña **una sola vez** para pegarlo allí, o se fuerza con `{"manual": true}`.
+- **Desemparejar se propaga**: `DELETE /api/federation/instances/{id}` avisa por petición firmada a `POST /api/federation/unpair`, así que la otra instancia también olvida a esta; la respuesta trae `peer_notified`. Emparejarse sigue sin dar acceso a nada: solo intercambia identidad y una clave de firma.
 - **Peticiones firmadas**: HMAC-SHA256 sobre `MÉTODO\nRUTA\nTIMESTAMP\nNONCE\nSHA256(cuerpo)`, con las cabeceras `X-Auralith-Instance`, `X-Auralith-Timestamp`, `X-Auralith-Nonce` y `X-Auralith-Signature`.
 - **Anti-replay**: el receptor guarda cada nonce aceptado durante el doble de la ventana de reloj (±300 s) y rechaza repetirlo; las marcas de tiempo fuera de esa ventana también se rechazan. La tabla se poda sola.
 - **Límites**: 60 peticiones firmadas por minuto y por instancia; el resto responde 429.
@@ -795,6 +796,8 @@ from apps.api.infrastructure.federation import signing
 headers = signing.signature_headers(secret, mi_instance_id, "POST", "/api/federation/verify")
 requests.post("https://otra-instancia/api/federation/verify", headers=headers)
 ```
+
+**Pruebas de dos instancias**: `tests/test_federation_live.py` levanta dos servidores uvicorn reales en loopback, con bases de datos, almacenamiento e identidades separadas, y prueba emparejamiento simétrico, firmas en ambos sentidos, replay, instancias privadas y desemparejamiento. No usa Render ni gasta ancho de banda; `AURALITH_FEDERATION_LIVE=0` lo salta. El permiso para hablar por HTTP con `127.0.0.1` existe solo con `AURALITH_ENV=development`, `AURALITH_FEDERATION_TEST_LOOPBACK=true` y los orígenes exactos en `AURALITH_FEDERATION_TEST_HOSTS`; en producción se sigue exigiendo HTTPS a direcciones públicas.
 
 Todavía **no** hay amigos remotos, playlists remotas ni acceso a bibliotecas ajenas: esta fase solo demuestra quién es cada instancia y que una petición es auténtica y reciente. Estar emparejado nunca dará acceso a una biblioteca; cada recurso tendrá que comprobar sus propios permisos.
 
