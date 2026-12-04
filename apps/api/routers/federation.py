@@ -9,6 +9,7 @@ A private instance (the default) exposes nothing: its discovery endpoint answers
 """
 
 import logging
+import os
 import secrets
 import time
 from datetime import datetime, timezone
@@ -16,14 +17,20 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
 
 from apps.api.core.security import SlidingWindowRateLimiter, get_client_ip
 from apps.api.deps import current_user, db_session, require_owner
 from apps.api.infrastructure.federation import client, discovery, identity, signing
 from apps.api.instance_settings import set_setting
-from apps.api.models import FederationNonce, RemoteInstance, User, normalize_utc
+from apps.api.models import (
+    FederationNonce,
+    RemoteFriendship,
+    RemoteInstance,
+    User,
+    normalize_utc,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +45,13 @@ VERIFY_WINDOW_SECONDS = 60
 # Pairing is the only unauthenticated call, and it stores a row: it is limited per
 # client address and the table has a ceiling, so a stranger cannot fill it.
 pair_rate_limiter = SlidingWindowRateLimiter()
-PAIR_LIMIT = 10
+DEFAULT_PAIR_LIMIT = 10
+PAIR_LIMIT_ENV = "AURALITH_FEDERATION_PAIR_LIMIT_PER_MINUTE"
 PAIR_WINDOW_SECONDS = 60
-MAX_REMOTE_INSTANCES = 100
+# A ceiling keeps the table bounded, but reaching it never refuses a newcomer:
+# see _make_room. It can be lowered on a small instance.
+DEFAULT_MAX_INSTANCES = 100
+MAX_INSTANCES_ENV = "AURALITH_FEDERATION_MAX_INSTANCES"
 PAIR_PATH = "/api/federation/pair"
 UNPAIR_PATH = "/api/federation/unpair"
 VERIFY_PATH = "/api/federation/verify"
@@ -118,6 +129,68 @@ def _find(db: Session, instance_id: str) -> RemoteInstance | None:
     return db.scalar(
         select(RemoteInstance).where(RemoteInstance.instance_id == instance_id)
     )
+
+
+def _pair_limit() -> int:
+    try:
+        value = int(os.getenv(PAIR_LIMIT_ENV, str(DEFAULT_PAIR_LIMIT)))
+    except ValueError:
+        return DEFAULT_PAIR_LIMIT
+    return max(1, value)
+
+
+def _instance_limit() -> int:
+    try:
+        value = int(os.getenv(MAX_INSTANCES_ENV, str(DEFAULT_MAX_INSTANCES)))
+    except ValueError:
+        return DEFAULT_MAX_INSTANCES
+    return max(2, value)
+
+
+def _make_room(db: Session) -> int:
+    """Keep the paired-instance table bounded without ever refusing a newcomer.
+
+    ``/pair`` is unauthenticated, so a stranger could otherwise occupy the last
+    slots and lock every legitimate pairing out. At the ceiling the least recently
+    seen peer is forgotten instead: a flood can churn rows, but it can never deny
+    a real instance its place. Rows that never proved themselves go first, then
+    the peers that have not signed a request in the longest time.
+    """
+    limit = _instance_limit()
+    total = db.scalar(select(func.count()).select_from(RemoteInstance)) or 0
+    if total < limit:
+        return 0
+    excess = total - limit + 1
+    stale = db.scalars(
+        select(RemoteInstance)
+        .order_by(
+            case((RemoteInstance.status == "paired", 1), else_=0),
+            RemoteInstance.last_seen_at.asc().nullsfirst(),
+            RemoteInstance.created_at.asc(),
+            RemoteInstance.id.asc(),
+        )
+        .limit(excess)
+    ).all()
+    for row in stale:
+        db.delete(row)
+        db.execute(
+            delete(FederationNonce).where(
+                FederationNonce.instance_id == row.instance_id
+            )
+        )
+        db.execute(
+            delete(RemoteFriendship).where(
+                RemoteFriendship.instance_id == row.instance_id
+            )
+        )
+    if stale:
+        db.commit()
+        logger.info(
+            "Federation table at its %s-instance ceiling; forgot %s least recently seen instance(s)",
+            limit,
+            len(stale),
+        )
+    return len(stale)
 
 
 def _pair_symmetric(db: Session, remote: RemoteInstance, request: Request) -> dict:
@@ -321,6 +394,9 @@ def remove_instance(
     peer_notified = _notify_unpair(db, remote)
     db.delete(remote)
     db.execute(delete(FederationNonce).where(FederationNonce.instance_id == instance_id))
+    db.execute(
+        delete(RemoteFriendship).where(RemoteFriendship.instance_id == instance_id)
+    )
     db.commit()
     logger.info("Removed instance %s (peer notified: %s)", instance_id, peer_notified)
     return {"removed": instance_id, "peer_notified": peer_notified}
@@ -344,7 +420,7 @@ def pair_from_peer(
     _require_enabled(db)
     retry_after = pair_rate_limiter.check(
         f"federation-pair:{get_client_ip(request)}",
-        limit=PAIR_LIMIT,
+        limit=_pair_limit(),
         window_seconds=PAIR_WINDOW_SECONDS,
     )
     if retry_after:
@@ -379,12 +455,9 @@ def pair_from_peer(
 
     remote = _find(db, payload.instance_id)
     if remote is None:
-        count = db.scalar(select(func.count()).select_from(RemoteInstance)) or 0
-        if count >= MAX_REMOTE_INSTANCES:
-            raise HTTPException(
-                status_code=429,
-                detail="This instance is already paired with too many others",
-            )
+        # Never refuse a newcomer for lack of room: otherwise a stranger could fill
+        # the last slots and block every legitimate pairing.
+        _make_room(db)
         remote = RemoteInstance(instance_id=found["instance_id"], base_url=found["base_url"])
         db.add(remote)
     remote.base_url = found["base_url"]
@@ -422,7 +495,7 @@ def pair_from_peer(
     }
 
 
-async def _authenticated_sender(
+async def authenticated_sender(
     db: Session,
     request: Request,
     instance: str | None,
@@ -466,6 +539,20 @@ async def _authenticated_sender(
     return remote
 
 
+async def signed_instance(
+    request: Request,
+    db: Annotated[Session, Depends(db_session)],
+    instance: Annotated[str | None, Header(alias=signing.INSTANCE_HEADER)] = None,
+    timestamp: Annotated[str | None, Header(alias=signing.TIMESTAMP_HEADER)] = None,
+    nonce: Annotated[str | None, Header(alias=signing.NONCE_HEADER)] = None,
+    signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
+) -> RemoteInstance:
+    """FastAPI dependency: the paired instance that signed this request."""
+    return await authenticated_sender(
+        db, request, instance, timestamp, nonce, signature
+    )
+
+
 @router.post(VERIFY_PATH)
 async def verify_instance(
     request: Request,
@@ -476,7 +563,7 @@ async def verify_instance(
     signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
 ):
     """Prove a paired instance, refusing stale signatures and replayed nonces."""
-    remote = await _authenticated_sender(
+    remote = await authenticated_sender(
         db, request, instance, timestamp, nonce, signature
     )
     remote.status = "paired"
@@ -500,12 +587,15 @@ async def unpair_instance(
     signature: Annotated[str | None, Header(alias=signing.SIGNATURE_HEADER)] = None,
 ):
     """A signed peer ends the pair; both sides forget each other."""
-    remote = await _authenticated_sender(
+    remote = await authenticated_sender(
         db, request, instance, timestamp, nonce, signature
     )
     sender = remote.instance_id
     db.delete(remote)
     db.execute(delete(FederationNonce).where(FederationNonce.instance_id == sender))
+    db.execute(
+        delete(RemoteFriendship).where(RemoteFriendship.instance_id == sender)
+    )
     db.commit()
     logger.info("Instance %s ended the pairing", sender)
     return {"unpaired": sender}

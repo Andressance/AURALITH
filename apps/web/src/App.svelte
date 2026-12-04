@@ -453,21 +453,30 @@
   }
 
   async function sendFriendRequest() {
-    const username = friendUsername.trim();
-    if (friendsBusy || !username) return;
+    const handle = friendUsername.trim();
+    if (friendsBusy || !handle) return;
+    const bare = handle.startsWith("@") ? handle.slice(1) : handle;
+    // "usuario" is local; "usuario@instancia" goes through the paired instance.
+    const remote = bare.includes("@");
     friendsBusy = true;
     friendsStatus = "";
     try {
-      const result = await api("/api/friends/requests", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username })
-      });
+      const result = await api(
+        remote ? "/api/friends/remote" : "/api/friends/requests",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(remote ? { handle } : { username: bare })
+        }
+      );
       friendUsername = "";
-      friendsStatus =
-        result.result === "accepted"
-          ? "Solicitud aceptada: ya sois amigos."
-          : "Solicitud enviada. Esperando respuesta.";
+      if (result.result === "accepted") {
+        friendsStatus = "Solicitud aceptada: ya sois amigos.";
+      } else if (result.result === "remote_requested") {
+        friendsStatus = "Solicitud enviada a la otra instancia. Esperando respuesta.";
+      } else {
+        friendsStatus = "Solicitud enviada. Esperando respuesta.";
+      }
       friends = result;
     } catch (cause) {
       friendsStatus = cause.message;
@@ -480,6 +489,20 @@
   const declineFriend = (id) => friendAction(`/api/friends/requests/${id}/decline`, { method: "POST" }, "Solicitud rechazada.");
   const cancelFriend = (id) => friendAction(`/api/friends/requests/${id}`, { method: "DELETE" }, "Solicitud retirada.");
   const unblockFriend = (account) => friendAction(`/api/friends/${account.id}/block`, { method: "DELETE" }, `${account.display_name} ya no está bloqueado.`);
+  const acceptRemoteFriend = (id) => friendAction(`/api/friends/remote/${id}/accept`, { method: "POST" }, "Solicitud remota aceptada.");
+  const declineRemoteFriend = (id) => friendAction(`/api/friends/remote/${id}/decline`, { method: "POST" }, "Solicitud remota rechazada.");
+  const cancelRemoteFriend = (id) => friendAction(`/api/friends/remote/${id}`, { method: "DELETE" }, "Solicitud remota retirada.");
+  const unblockRemoteFriend = (row) => friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "DELETE" }, `${row.user.display_name} ya no está bloqueado.`);
+
+  async function removeRemoteFriend(row) {
+    if (!window.confirm(`¿Quitar a ${row.user.display_name} de tus amigos?`)) return;
+    await friendAction(`/api/friends/remote/${row.request_id}`, { method: "DELETE" }, `${row.user.display_name} ya no es tu amigo.`);
+  }
+
+  async function blockRemoteFriend(row) {
+    if (!window.confirm(`¿Bloquear a ${row.user.display_name}? No podréis enviaros solicitudes.`)) return;
+    await friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "POST" }, `${row.user.display_name} está bloqueado.`);
+  }
 
   async function removeFriend(account) {
     if (!window.confirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`)) return;
@@ -1917,6 +1940,12 @@
           onRemoveFriend={removeFriend}
           onBlockFriend={blockFriend}
           onUnblockFriend={unblockFriend}
+          onAcceptRemoteFriend={acceptRemoteFriend}
+          onDeclineRemoteFriend={declineRemoteFriend}
+          onCancelRemoteFriend={cancelRemoteFriend}
+          onRemoveRemoteFriend={removeRemoteFriend}
+          onBlockRemoteFriend={blockRemoteFriend}
+          onUnblockRemoteFriend={unblockRemoteFriend}
           onDownloadBackup={downloadBackup}
           onRestoreBackup={restoreBackup}
           onExportHistory={exportListeningHistory}

@@ -8,6 +8,9 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Fixed
 
+- Pairing no longer refuses a newcomer when the instance table is at its ceiling: the
+  least recently seen peer is forgotten instead (unverified rows first), so a stranger
+  cannot fill the last places and lock legitimate pairings out.
 - A database created before Alembic kept the columns it started with, so a deploy that
   had to run on the Supabase standby died with `column users.display_name does not
   exist`: a new migration now adds the tables and columns the models have and the
@@ -30,6 +33,13 @@ All notable changes to Auralith are documented here. The format follows
 - Federation protocol version 2, announced in `/.well-known/auralith` together with
   `symmetric-pairing` and `signed-unpair`: a peer running only version 1 is now refused
   instead of ending up with a one-sided pair it cannot remove from the other side.
+- Remote friends: add an account of a paired instance by `usuario@instancia`, send a
+  request, accept or decline it, remove the friend and block or unblock across
+  instances. Each account gets an opaque `federation_key`, and requests carry only that
+  key and the username its owner shows, never a numeric id. Blocks hold on both sides
+  even if one instance is offline, and only paired instances can call the signed
+  endpoints. Being friends still grants no access to a library or a playlist.
+- Federation protocol version 3, which announces the remote-friends endpoints.
 - A federation suite with two real instances (`tests/test_federation_live.py`): two
   uvicorn processes with separate databases and storage on loopback, so pairing,
   signatures, replay refusal, private instances and unpairing are tested over real

@@ -34,6 +34,10 @@ class User(Base):
     avatar_path = Column(String)
     password_hash = Column(String, nullable=False)
     role = Column(String, default="owner", nullable=False)
+    # Opaque id another instance may address this account by. Created on first
+    # use so accounts that predate federation need no backfill; NULL is allowed
+    # and is never a valid key.
+    federation_key = Column(String(32), unique=True, index=True, nullable=True)
 
 
 class Session(Base):
@@ -247,6 +251,36 @@ class RemoteInstance(Base):
         default=lambda: datetime.now(timezone.utc),
     )
     last_seen_at = Column(DateTime, nullable=True)
+
+
+class RemoteFriendship(Base):
+    """A friendship or request with an account on another paired instance.
+
+    Rows are keyed by the remote instance and the remote account's opaque
+    federation key, never by a username that could change or be re-registered.
+    ``pending_out`` waits for them, ``pending_in`` waits for us, ``accepted`` is
+    mutual, ``blocked`` is our block and ``remote_blocked`` is theirs.
+    """
+
+    __tablename__ = "remote_friendships"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "instance_id", "remote_key", name="uq_remote_friendship"
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    remote_key = Column(String(32), nullable=False, index=True)
+    remote_username = Column(String(64), nullable=False)
+    remote_display_name = Column(String(120))
+    status = Column(String(16), nullable=False, default="pending_out")
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    responded_at = Column(DateTime, nullable=True)
 
 
 class FederationNonce(Base):

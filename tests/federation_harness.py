@@ -17,8 +17,10 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -28,6 +30,8 @@ OWNER_USERNAME = "owner"
 OWNER_PASSWORD = "FederationLive12345!"
 START_TIMEOUT_SECONDS = 45
 LOG_TAIL_CHARS = 4000
+# Low enough that a test can fill the table with a handful of fake instances.
+MAX_INSTANCES = 3
 
 
 class HarnessError(RuntimeError):
@@ -94,6 +98,86 @@ def _wait_for_health(instance: "Instance") -> None:
     )
 
 
+class StrangerServer:
+    """A fake federation instance that can claim any id, for abuse tests.
+
+    Discovery is served from ``/<id>/.well-known/auralith`` and the requested id is
+    echoed back, so one process can impersonate as many instances as a test needs.
+    Its verify endpoint answers 200, which is all the receiving instance checks, so
+    the fake rows even look verified: the table ceiling must hold anyway.
+    """
+
+    def __init__(self):
+        self.port = free_port()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), self._handler())
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def url(self, instance_id: str) -> str:
+        return f"http://127.0.0.1:{self.port}/{instance_id}"
+
+    def pair_payload(self, instance_id: str, secret: str | None = None) -> dict:
+        from apps.api.infrastructure.federation import signing
+
+        shared = secret or ("s" * 40)
+        timestamp = int(time.time())
+        nonce = secrets.token_urlsafe(18)
+        base_url = self.url(instance_id)
+        return {
+            "instance_id": instance_id,
+            "base_url": base_url,
+            "name": "Stranger",
+            "secret": shared,
+            "timestamp": timestamp,
+            "nonce": nonce,
+            "proof": signing.pairing_proof(
+                shared, instance_id, base_url, timestamp, nonce
+            ),
+        }
+
+    def _handler(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _send(self, status: int, payload: dict | None = None) -> None:
+                body = json.dumps(payload or {}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parts = [part for part in self.path.split("/") if part]
+                if len(parts) >= 3 and parts[-2:] == [".well-known", "auralith"]:
+                    self._send(
+                        200,
+                        {
+                            "protocol": 2,
+                            "instance_id": parts[0],
+                            "name": "Stranger",
+                            "federation": True,
+                            "features": ["signed-requests"],
+                        },
+                    )
+                    return
+                self._send(404, {"detail": "Not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                self._send(200, {"ok": True})
+
+        return Handler
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+
 @dataclass
 class Instance:
     """One running Auralith server plus a client already signed in as its owner."""
@@ -143,6 +227,7 @@ class Cluster:
     def __init__(self, root: Path):
         self.root = root
         self.instances: list[Instance] = []
+        self.stranger: StrangerServer | None = None
 
     def __enter__(self) -> "Cluster":
         self.start()
@@ -156,7 +241,11 @@ class Cluster:
         while second == first:
             second = free_port()
         ports = {"alpha": first, "bravo": second}
-        hosts = ",".join(f"127.0.0.1:{port}" for port in ports.values())
+        self.stranger = StrangerServer()
+        hosts = ",".join(
+            [f"127.0.0.1:{port}" for port in ports.values()]
+            + [f"127.0.0.1:{self.stranger.port}"]
+        )
         for name, port in ports.items():
             self.instances.append(self._start_instance(name, port, hosts))
 
@@ -181,6 +270,10 @@ class Cluster:
                 "AURALITH_FEDERATION_ENABLED": "true",
                 "AURALITH_FEDERATION_TEST_LOOPBACK": "true",
                 "AURALITH_FEDERATION_TEST_HOSTS": hosts,
+                "AURALITH_FEDERATION_MAX_INSTANCES": str(MAX_INSTANCES),
+                # Every test talks from 127.0.0.1, so the production ceiling of 10
+                # pairing requests per minute would be shared by the whole module.
+                "AURALITH_FEDERATION_PAIR_LIMIT_PER_MINUTE": "1000",
                 "AURALITH_PUBLIC_URL": base_url,
                 "AURALITH_INSTANCE_NAME": f"Auralith {name}",
                 "AURALITH_MEDIA_SECRET": secrets.token_urlsafe(48),
@@ -256,8 +349,13 @@ class Cluster:
         for instance in self.instances:
             try:
                 instance.post("/api/federation/settings", json={"mode": "federated"})
-                for remote in instance.get("/api/federation").json()["instances"]:
-                    instance.delete(f"/api/federation/instances/{remote['instance_id']}")
+                for _ in range(MAX_INSTANCES + 5):
+                    peers = instance.get("/api/federation").json()["instances"]
+                    if not peers:
+                        break
+                    instance.delete(
+                        f"/api/federation/instances/{peers[0]['instance_id']}"
+                    )
             except (httpx.HTTPError, KeyError, ValueError):
                 # A test that stopped an instance on purpose: nothing to clean.
                 continue
@@ -277,6 +375,9 @@ class Cluster:
         for instance in self.instances:
             self._stop_process(instance)
         self.instances.clear()
+        if self.stranger is not None:
+            self.stranger.stop()
+            self.stranger = None
 
 
 def signed_post(

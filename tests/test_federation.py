@@ -105,7 +105,7 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["protocol"] == identity.PROTOCOL_VERSION == 2
+    assert payload["protocol"] == identity.PROTOCOL_VERSION == 3
     assert payload["federation"] is True
     assert len(payload["instance_id"]) == 32
     assert payload["discovery"] == "/.well-known/auralith"

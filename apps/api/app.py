@@ -28,6 +28,7 @@ from apps.api.routers import (
     devices,
     favorites,
     federation,
+    federation_friends,
     friends,
     health,
     jams,
@@ -178,6 +179,7 @@ async def database_pool_timeout(request: Request, error: DatabaseTimeoutError):
 
 app.include_router(health.router)
 app.include_router(federation.router)
+app.include_router(federation_friends.router)
 app.include_router(friends.router)
 app.include_router(auth.router)
 app.include_router(users.router)

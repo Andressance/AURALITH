@@ -30,7 +30,8 @@ FEDERATION_MODE_KEY = "federation_mode"
 # Bumped only when a change cannot be read by the previous protocol.
 # 2 adds the signed unpair request, so a peer has to know it before a removal
 # can be propagated instead of silently leaving a one-sided pair behind.
-PROTOCOL_VERSION = 2
+# 3 adds the signed remote-friendship endpoints.
+PROTOCOL_VERSION = 3
 
 MODE_PRIVATE = "private"
 MODE_FEDERATED = "federated"
@@ -105,6 +106,32 @@ def instance_secret(db: "Session") -> str:
     return _stored_or_new(db, INSTANCE_SECRET_KEY, lambda: new_shared_secret())
 
 
+def user_federation_key(db: "Session", user) -> str:
+    """The opaque key another instance addresses one local account by.
+
+    Created on first use, so accounts that predate federation need no backfill,
+    and unique, so a key can never point at two people.
+    """
+    if user.federation_key:
+        return user.federation_key
+    for _ in range(3):
+        value = uuid.uuid4().hex
+        savepoint = db.begin_nested()
+        try:
+            user.federation_key = value
+            db.flush()
+            savepoint.commit()
+        except IntegrityError:
+            savepoint.rollback()
+            db.refresh(user)
+            if user.federation_key:
+                return user.federation_key
+            continue
+        db.commit()
+        return value
+    raise RuntimeError("Could not assign a federation key")
+
+
 def public_identity(db: "Session") -> dict:
     """What another instance may learn without pairing: no secret, ever."""
     enabled = federation_enabled(db)
@@ -119,6 +146,7 @@ def public_identity(db: "Session") -> dict:
                 "replay-protection",
                 "symmetric-pairing",
                 "signed-unpair",
+                "remote-friends",
             ]
             if enabled
             else []

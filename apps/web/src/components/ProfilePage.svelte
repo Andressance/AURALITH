@@ -33,6 +33,12 @@
   export let friends = null;
   export let friendsBusy = false;
   export let friendsStatus = "";
+  export let onAcceptRemoteFriend = () => {};
+  export let onDeclineRemoteFriend = () => {};
+  export let onCancelRemoteFriend = () => {};
+  export let onRemoveRemoteFriend = () => {};
+  export let onBlockRemoteFriend = () => {};
+  export let onUnblockRemoteFriend = () => {};
   export let friendUsername = "";
   export let onSendFriendRequest = () => {};
   export let onAcceptFriend = () => {};
@@ -237,7 +243,7 @@
     <section class="profile-account-actions">
       <div>
         <span>Amigos</span>
-        <p>Añade a otras personas de esta instancia. Ser amigo solo sirve para compartir playlists contigo: nunca da acceso a tu biblioteca ni a tus canciones.</p>
+        <p>Añade a otras personas de esta instancia o de otra instancia emparejada con usuario@instancia. Ser amigo solo sirve para compartir playlists contigo: nunca da acceso a tu biblioteca ni a tus canciones.</p>
       </div>
       <div class="friends-panel">
         <form
@@ -249,9 +255,9 @@
         >
           <input
             bind:value={friendUsername}
-            placeholder="@usuario"
+            placeholder="@usuario o usuario@instancia"
             aria-label="Usuario para añadir como amigo"
-            maxlength="63"
+            maxlength="255"
           />
           <button type="submit" disabled={friendsBusy || !friendUsername.trim()}>Enviar solicitud</button>
         </form>
@@ -313,8 +319,68 @@
             </div>
           {/each}
         {/if}
-        {#if !friends.friends.length && !friends.incoming.length && !friends.outgoing.length && !friends.blocked.length}
-          <p class="history-status">Todavía no tienes amigos. Escribe un usuario para enviarle una solicitud.</p>
+        {#if friends.remote?.incoming.length}
+          <p class="friends-label">Solicitudes de otras instancias</p>
+          {#each friends.remote.incoming as request (request.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{request.user.display_name}</strong>
+                <span>@{request.user.username} · {request.user.instance_name}</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onAcceptRemoteFriend(request.request_id)} disabled={friendsBusy}>Aceptar</button>
+                <button type="button" onclick={() => onDeclineRemoteFriend(request.request_id)} disabled={friendsBusy}>Rechazar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.remote?.friends.length}
+          <p class="friends-label">Amigos en otras instancias</p>
+          {#each friends.remote.friends as friend (friend.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{friend.user.display_name}</strong>
+                <span>@{friend.user.username} · {friend.user.instance_name}</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onBlockRemoteFriend(friend)} disabled={friendsBusy}>Bloquear</button>
+                <button type="button" onclick={() => onRemoveRemoteFriend(friend)} disabled={friendsBusy}>Quitar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.remote?.outgoing.length}
+          <p class="friends-label">Solicitudes enviadas a otras instancias</p>
+          {#each friends.remote.outgoing as request (request.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{request.user.display_name}</strong>
+                <span>@{request.user.username} · {request.user.instance_name} · pendiente</span>
+              </div>
+              <div class="friends-actions">
+                <button type="button" onclick={() => onCancelRemoteFriend(request.request_id)} disabled={friendsBusy}>Cancelar</button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if friends.remote?.blocked.length}
+          <p class="friends-label">Bloqueados en otras instancias</p>
+          {#each friends.remote.blocked as blocked (blocked.request_id)}
+            <div class="federation-instance">
+              <div>
+                <strong>{blocked.user.display_name}</strong>
+                <span>@{blocked.user.username} · {blocked.user.instance_name}{blocked.status === "remote_blocked" ? " · te bloqueó" : ""}</span>
+              </div>
+              <div class="friends-actions">
+                {#if blocked.status === "blocked"}
+                  <button type="button" onclick={() => onUnblockRemoteFriend(blocked)} disabled={friendsBusy}>Desbloquear</button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        {/if}
+        {#if !friends.friends.length && !friends.incoming.length && !friends.outgoing.length && !friends.blocked.length && !friends.remote?.friends.length && !friends.remote?.incoming.length && !friends.remote?.outgoing.length && !friends.remote?.blocked.length}
+          <p class="history-status">Todavía no tienes amigos. Escribe un usuario o usuario@instancia para enviarle una solicitud.</p>
         {/if}
         {#if friendsStatus}
           <p class="history-status" role="status">{friendsStatus}</p>
