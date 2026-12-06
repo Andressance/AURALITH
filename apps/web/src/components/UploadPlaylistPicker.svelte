@@ -14,7 +14,7 @@
     <button onclick={onClose}>×</button>
   </div>
   <form onsubmit={(event) => { event.preventDefault(); onConfirm(); }}>
-    <input bind:value={uploadNewPlaylistName} placeholder="Crear una nueva playlist" maxlength="200" />
+    <input bind:value={uploadNewPlaylistName} placeholder="Crear una nueva playlist" aria-label="Crear una nueva playlist" maxlength="200" />
     <div class="upload-playlist-options">
       {#each playlists.filter((playlist) => !playlist.shared || playlist.role !== "viewer") as playlist}
         <label>

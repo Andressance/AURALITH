@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 from apps.api import friendships
 from apps.api.deps import current_user, db_session
 from apps.api.infrastructure.federation import friendship, identity
+from apps.api.infrastructure.federation import items as item_wire
+from apps.api.infrastructure.federation import library as library_wire
 from apps.api.infrastructure.federation import playlists as playlist_wire
+from apps.api.infrastructure.federation import profiles as profile_wire
 from apps.api.models import (
     Friendship,
     RemoteFriendship,
@@ -412,6 +415,48 @@ def _remote_row(
     )
 
 
+@router.get("/api/friends/remote/{row_id}/profile")
+def remote_friend_profile(
+    row_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Ask a remote friend's instance for their profile, if they share it."""
+    row = _remote_row_or_404(db, row_id, user)
+    if row.status != "accepted":
+        raise HTTPException(
+            status_code=403, detail="Only accepted remote friends have a profile"
+        )
+    remote = _remote_of(db, row)
+    if remote is None or not remote.secret:
+        raise HTTPException(status_code=409, detail="That instance is no longer paired")
+    if not identity.supports(remote, "remote-profiles"):
+        return {"available": False, "reason": "unsupported"}
+    try:
+        status, body = profile_wire.fetch(
+            db,
+            remote,
+            identity.user_federation_key(db, user),
+            row.remote_key,
+        )
+    except friendship.RemoteDeliveryError as error:
+        raise HTTPException(
+            status_code=502, detail=f"Could not reach that instance: {error}"
+        ) from error
+    if status == 403:
+        # A private profile and a friendship the source no longer accepts are
+        # both 403; only the first one is a privacy choice worth naming.
+        detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
+        if "profile is private" in detail:
+            return {"available": False, "reason": "private"}
+        return {"available": False, "reason": "unavailable"}
+    if status in {401, 404}:
+        return {"available": False, "reason": "unavailable"}
+    if status != 200 or not isinstance(body, dict):
+        raise HTTPException(status_code=502, detail="That instance refused the profile")
+    return {"available": True, "profile": body}
+
+
 def _remote_row_or_404(db: Session, row_id: int, user: User) -> RemoteFriendship:
     row = db.get(RemoteFriendship, row_id)
     if row is None or row.user_id != user.id:
@@ -566,6 +611,8 @@ def remove_remote_friend(
             },
         )
     playlist_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
+    library_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
+    item_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
     db.delete(row)
     db.commit()
     return _overview(db, user)
@@ -598,6 +645,8 @@ def block_remote_friend(
                 "Could not tell %s about the block: %s", row.instance_id, error
             )
     playlist_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
+    library_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
+    item_wire.purge_pair(db, user.id, row.instance_id, row.remote_key)
     row.status = "blocked"
     row.responded_at = _now()
     db.commit()

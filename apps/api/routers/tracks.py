@@ -9,20 +9,19 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
-from fastapi.responses import RedirectResponse, StreamingResponse
 from mutagen import File as MutagenFile
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from apps.api.core.audio_validation import validate_audio
 from apps.api.core.playlist_import import normalize_isrc
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
+from apps.api.infrastructure.federation import items as item_wire
 from apps.api.media import (
     ALLOWED_SUFFIXES,
+    audio_stream_response,
     extract_cover,
     image_response,
-    is_missing_storage_object,
-    iter_storage,
     optimize_image_with_limit,
 )
 from apps.api.models import (
@@ -31,10 +30,11 @@ from apps.api.models import (
     ListeningPlay,
     Playlist,
     PlaylistTrack,
+    RemoteAudioGrant,
     Track,
     User,
 )
-from apps.api.runtime import MEDIA_URL_TTL_SECONDS, STORAGE_REDIRECTS, storage
+from apps.api.runtime import storage
 from apps.api.serializers import track_to_dict
 
 logger = logging.getLogger(__name__)
@@ -243,77 +243,10 @@ def stream_track(
     track = db.scalar(select(Track).where(Track.id == track_id))
     if not track or is_track_hidden(db, user, track_id):
         raise HTTPException(status_code=404, detail="Track not found")
-    stored_path = track.stored_path
-    mime_type = track.mime_type
-    # Ask the backend the file was stored on first: without the hint a song kept
-    # on the second quota costs a failed request on the first one every time.
-    hint = getattr(storage, "prefer", None)
-    if callable(hint):
-        hint(stored_path, track.storage_provider)
-    # A backend that can sign a URL serves the audio straight to the browser, so
-    # this server only answers the redirect instead of carrying every byte.
-    if STORAGE_REDIRECTS:
-        sign = getattr(storage, "signed_url", None)
-        if callable(sign):
-            direct = sign(stored_path, MEDIA_URL_TTL_SECONDS)
-            if direct:
-                db.close()
-                return RedirectResponse(
-                    direct,
-                    status_code=302,
-                    # Never cache the redirect: it carries a URL that expires.
-                    headers={"Cache-Control": "no-store"},
-                )
     # Return the pooled connection before streaming: the response body can last
     # for minutes and must not keep a database connection checked out.
     db.close()
-    try:
-        size = storage.size(stored_path)
-    except Exception as error:
-        if is_missing_storage_object(error):
-            raise HTTPException(status_code=404, detail="Audio file missing") from error
-        logger.warning("Unable to read audio object %s: %s", stored_path, error)
-        raise HTTPException(status_code=503, detail="Audio temporarily unavailable") from error
-    start, end = 0, size - 1
-    status = 200
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
-        "Content-Type": mime_type,
-    }
-    if range_header:
-        try:
-            range_unit, range_value = range_header.replace(" ", "").split("=", 1)
-            if range_unit != "bytes":
-                raise ValueError
-            start_text, end_text = range_value.split("-", 1)
-            if start_text:
-                start = int(start_text)
-                end = int(end_text) if end_text else size - 1
-                if start < 0:
-                    raise ValueError
-            else:
-                if not end_text:
-                    raise ValueError
-                suffix_length = int(end_text)
-                if suffix_length <= 0:
-                    raise ValueError
-                start = max(0, size - suffix_length)
-                end = size - 1
-            if start >= size or end < start:
-                raise ValueError
-            end = min(end, size - 1)
-            status = 206
-            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        except ValueError:
-            raise HTTPException(status_code=416, detail="Invalid Range")
-    headers["Content-Length"] = str(end - start + 1)
-    return StreamingResponse(
-        iter_storage(storage, stored_path, start, end),
-        status_code=status,
-        headers=headers,
-        media_type=mime_type,
-    )
+    return audio_stream_response(track, range_header)
 
 @router.delete("/api/tracks/{track_id}")
 def delete_track(
@@ -348,6 +281,14 @@ def delete_track(
             db.commit()
         return {"ok": True, "hidden": True}
     storage.delete(track.stored_path)
+    # A track shared on its own is revoked before its row goes; album shares
+    # stay and simply lose this track on the next refresh.
+    item_wire.revoke_track_shares(db, track)
+    # A grant points at the track: drop it before the row so a strict database
+    # never refuses the delete on the foreign key.
+    db.execute(
+        delete(RemoteAudioGrant).where(RemoteAudioGrant.track_id == track_id)
+    )
     db.query(PlaylistTrack).filter(PlaylistTrack.track_id == track_id).delete()
     db.query(Favorite).filter(Favorite.track_id == track_id).delete()
     # Listening history rows point at the track, so they go with it.

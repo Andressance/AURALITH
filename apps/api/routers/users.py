@@ -27,7 +27,9 @@ from apps.api.models import (
     ListeningPlay,
     Playlist,
     PlaylistTrack,
+    RemoteLibraryShare,
     Session as UserSession,
+    SharedRemoteLibrary,
     StatsDashboard,
     Track,
     User,
@@ -160,6 +162,13 @@ def delete_guest(
     db.query(UserSession).filter(UserSession.user_id == account.id).delete()
     db.query(ListeningPlay).filter(ListeningPlay.user_id == account.id).delete()
     db.query(StatsDashboard).filter(StatsDashboard.user_id == account.id).delete()
+    # A deleted account must not leave a library grant or a reference behind.
+    db.query(RemoteLibraryShare).filter(
+        RemoteLibraryShare.user_id == account.id
+    ).delete()
+    db.query(SharedRemoteLibrary).filter(
+        SharedRemoteLibrary.user_id == account.id
+    ).delete()
     db.query(Playlist).filter(Playlist.user_id == account.id).delete()
     db.query(Track).filter(Track.user_id == account.id).delete()
     db.delete(account)
@@ -215,6 +224,27 @@ async def update_profile(
     db.commit()
     db.refresh(user)
     return user_profile(user)
+
+@router.post("/api/profile/remote")
+def update_remote_profile(
+    payload: dict,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Choose what accepted remote friends may see on this account's profile."""
+    visibility = str(payload.get("visibility") or "").strip().lower()
+    if visibility not in {"friends", "private"}:
+        raise HTTPException(
+            status_code=400, detail="Visibility must be friends or private"
+        )
+    show_stats = bool(payload.get("show_stats"))
+    user.remote_profile_visibility = visibility
+    # Statistics are part of a visible profile; a private one carries none.
+    user.remote_profile_stats = show_stats and visibility == "friends"
+    db.commit()
+    db.refresh(user)
+    return user_profile(user)
+
 
 @router.post("/api/profile/avatar")
 async def update_profile_avatar(

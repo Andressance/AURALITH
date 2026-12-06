@@ -50,7 +50,7 @@
         <strong>Entrar en un jam</strong>
         <p>Pide el código a quien lo haya creado.</p>
         <form onsubmit={(event) => { event.preventDefault(); onJoin(); }}>
-          <input bind:value={jamJoinCode} placeholder="Código" maxlength="12" />
+          <input bind:value={jamJoinCode} placeholder="Código" aria-label="Código del jam" maxlength="12" />
           <button type="submit">Entrar</button>
         </form>
       </article>

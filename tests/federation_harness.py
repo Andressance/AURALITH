@@ -32,6 +32,9 @@ START_TIMEOUT_SECONDS = 45
 LOG_TAIL_CHARS = 4000
 # Low enough that a test can fill the table with a handful of fake instances.
 MAX_INSTANCES = 3
+# Long enough that a revocation test never races the expiry, short enough that
+# the expiry test can wait it out.
+AUDIO_GRANT_TTL_SECONDS = 10
 
 
 class HarnessError(RuntimeError):
@@ -187,7 +190,7 @@ class Instance:
     base_url: str
     data_dir: Path
     log_path: Path
-    process: subprocess.Popen
+    process: subprocess.Popen | None
     client: httpx.Client
     token: str = ""
 
@@ -228,6 +231,7 @@ class Cluster:
         self.root = root
         self.instances: list[Instance] = []
         self.stranger: StrangerServer | None = None
+        self.hosts = ""
 
     def __enter__(self) -> "Cluster":
         self.start()
@@ -242,12 +246,12 @@ class Cluster:
             second = free_port()
         ports = {"alpha": first, "bravo": second}
         self.stranger = StrangerServer()
-        hosts = ",".join(
+        self.hosts = ",".join(
             [f"127.0.0.1:{port}" for port in ports.values()]
             + [f"127.0.0.1:{self.stranger.port}"]
         )
         for name, port in ports.items():
-            self.instances.append(self._start_instance(name, port, hosts))
+            self.instances.append(self._start_instance(name, port, self.hosts))
 
     def _environment(self, name: str, port: int, hosts: str) -> tuple[dict, Path, Path]:
         data_dir = self.root / name
@@ -263,6 +267,9 @@ class Cluster:
                 "AURALITH_STORAGE_DIR": str(data_dir / "music"),
                 "AURALITH_DB_URL": f"sqlite:///{data_dir / 'instance.db'}",
                 "AURALITH_DB_MIRROR_INTERVAL_SECONDS": "0",
+                # Retry a lost federation delivery quickly, so a test need not wait
+                # for the production interval.
+                "AURALITH_FEDERATION_OUTBOX_INTERVAL_SECONDS": "1",
                 "AURALITH_STORAGE_PROVIDER": "local",
                 "AURALITH_OWNER_USERNAME": OWNER_USERNAME,
                 "AURALITH_OWNER_PASSWORD": OWNER_PASSWORD,
@@ -279,6 +286,17 @@ class Cluster:
                 # legitimate request while the test floods it.
                 "AURALITH_FEDERATION_MAX_PENDING": "200",
                 "AURALITH_FEDERATION_MAX_PENDING_PER_ADDRESS": "200",
+                # Audio grants must be short here so expiry is testable; the
+                # rate limit is raised so the whole module shares one window.
+                "AURALITH_FEDERATION_AUDIO_GRANT_TTL_SECONDS": str(
+                    AUDIO_GRANT_TTL_SECONDS
+                ),
+                "AURALITH_FEDERATION_AUDIO_GRANT_LIMIT_PER_MINUTE": "1000",
+                # Every test talks from 127.0.0.1, so the per-address API ceiling
+                # would otherwise be shared by the whole module.
+                "AURALITH_RATE_LIMIT_PER_MINUTE": "100000",
+                # Signed calls are also limited per peer; the module makes many.
+                "AURALITH_FEDERATION_REQUEST_LIMIT_PER_MINUTE": "100000",
                 "AURALITH_PUBLIC_URL": base_url,
                 "AURALITH_INSTANCE_NAME": f"Auralith {name}",
                 "AURALITH_MEDIA_SECRET": secrets.token_urlsafe(48),
@@ -294,8 +312,29 @@ class Cluster:
     def _start_instance(self, name: str, port: int, hosts: str) -> Instance:
         env, data_dir, log_path = self._environment(name, port, hosts)
         _apply_schema(env)
-        log_file = log_path.open("w")
-        process = subprocess.Popen(
+        instance = Instance(
+            name=name,
+            port=port,
+            base_url=f"http://127.0.0.1:{port}",
+            data_dir=data_dir,
+            log_path=log_path,
+            process=None,
+            client=httpx.Client(
+                base_url=f"http://127.0.0.1:{port}",
+                timeout=10.0,
+                follow_redirects=False,
+            ),
+        )
+        self._spawn(instance)
+        return instance
+
+    def _instance(self, name: str) -> Instance:
+        return next(instance for instance in self.instances if instance.name == name)
+
+    def _spawn(self, instance: Instance) -> None:
+        """Start (or restart) one instance over its existing data directory."""
+        env, _, _ = self._environment(instance.name, instance.port, self.hosts)
+        instance.process = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -304,28 +343,20 @@ class Cluster:
                 "--host",
                 "127.0.0.1",
                 "--port",
-                str(port),
+                str(instance.port),
                 "--log-level",
                 "warning",
             ],
             cwd=PROJECT_ROOT,
             env=env,
-            stdout=log_file,
+            stdout=instance.log_path.open("a"),
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-        instance = Instance(
-            name=name,
-            port=port,
-            base_url=f"http://127.0.0.1:{port}",
-            data_dir=data_dir,
-            log_path=log_path,
-            process=process,
-            client=httpx.Client(
-                base_url=f"http://127.0.0.1:{port}",
-                timeout=10.0,
-                follow_redirects=False,
-            ),
+        instance.client = httpx.Client(
+            base_url=instance.base_url,
+            timeout=10.0,
+            follow_redirects=False,
         )
         try:
             _wait_for_health(instance)
@@ -333,7 +364,14 @@ class Cluster:
         except Exception:
             self._stop_process(instance)
             raise
-        return instance
+
+    def stop_instance(self, name: str) -> None:
+        """Stop one instance, as an outage would, keeping its data on disk."""
+        self._stop_process(self._instance(name))
+
+    def restart(self, name: str) -> None:
+        """Bring a previously stopped instance back on the same port and data."""
+        self._spawn(self._instance(name))
 
     @staticmethod
     def _login(instance: Instance) -> None:
@@ -352,6 +390,7 @@ class Cluster:
     def reset(self) -> None:
         """Federated mode and no peers, whatever a previous test left behind."""
         for instance in self.instances:
+            self._clear_outbox(instance)
             try:
                 instance.post("/api/federation/settings", json={"mode": "federated"})
                 for _ in range(MAX_INSTANCES + 5):
@@ -373,14 +412,25 @@ class Cluster:
                 continue
 
     @staticmethod
+    def _clear_outbox(instance: Instance) -> None:
+        """Drop deliveries a previous test left behind, even if it stopped the peer."""
+        try:
+            with sqlite3.connect(instance.data_dir / "instance.db", timeout=10) as db:
+                db.execute("DELETE FROM federation_outbox")
+        except sqlite3.Error:
+            # An older schema without the table has nothing to clear.
+            pass
+
+    @staticmethod
     def _stop_process(instance: Instance) -> None:
-        if instance.process.poll() is None:
+        if instance.process is not None and instance.process.poll() is None:
             instance.process.terminate()
             try:
                 instance.process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 instance.process.kill()
                 instance.process.wait(timeout=10)
+        instance.process = None
         instance.client.close()
 
     def stop(self) -> None:

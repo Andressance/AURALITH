@@ -8,13 +8,18 @@ from pathlib import Path, PurePosixPath
 from typing import Callable
 
 from fastapi import HTTPException, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
 from apps.api.core.security import media_signature, media_signature_expiry
 from apps.api.models import Track, User
-from apps.api.runtime import MEDIA_SECRET, MEDIA_URL_TTL_SECONDS, storage
+from apps.api.runtime import (
+    MEDIA_SECRET,
+    MEDIA_URL_TTL_SECONDS,
+    STORAGE_REDIRECTS,
+    storage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +178,88 @@ def extract_cover(tags) -> tuple[bytes, str] | None:
     except Exception:
         pass
     return None
+
+def audio_stream_response(
+    track: Track,
+    range_header: str | None,
+    *,
+    allow_redirect: bool = True,
+    cache_control: str = "private, max-age=3600",
+    redirect_ttl_seconds: int = MEDIA_URL_TTL_SECONDS,
+):
+    """Serve a track's bytes with Range support, or redirect to its storage.
+
+    Local playback and the federation audio path share this so both parse Range,
+    report sizes and fail the same way. Federation passes ``allow_redirect=False``:
+    a storage URL that outlives the grant would defeat the grant's expiry and let
+    the listener download the object directly.
+    """
+    stored_path = track.stored_path
+    mime_type = track.mime_type
+    # Ask the backend the file was stored on first: without the hint a song kept
+    # on the second quota costs a failed request on the first one every time.
+    hint = getattr(storage, "prefer", None)
+    if callable(hint):
+        hint(stored_path, track.storage_provider)
+    if allow_redirect and STORAGE_REDIRECTS:
+        sign = getattr(storage, "signed_url", None)
+        if callable(sign):
+            direct = sign(stored_path, redirect_ttl_seconds)
+            if direct:
+                # Never cache the redirect: it carries a URL that expires.
+                return RedirectResponse(
+                    direct,
+                    status_code=302,
+                    headers={"Cache-Control": "no-store"},
+                )
+    try:
+        size = storage.size(stored_path)
+    except Exception as error:
+        if is_missing_storage_object(error):
+            raise HTTPException(status_code=404, detail="Audio file missing") from error
+        logger.warning("Unable to read audio object %s: %s", stored_path, error)
+        raise HTTPException(status_code=503, detail="Audio temporarily unavailable") from error
+    start, end = 0, size - 1
+    status = 200
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": cache_control,
+        "Content-Type": mime_type,
+    }
+    if range_header:
+        try:
+            range_unit, range_value = range_header.replace(" ", "").split("=", 1)
+            if range_unit != "bytes":
+                raise ValueError
+            start_text, end_text = range_value.split("-", 1)
+            if start_text:
+                start = int(start_text)
+                end = int(end_text) if end_text else size - 1
+                if start < 0:
+                    raise ValueError
+            else:
+                if not end_text:
+                    raise ValueError
+                suffix_length = int(end_text)
+                if suffix_length <= 0:
+                    raise ValueError
+                start = max(0, size - suffix_length)
+                end = size - 1
+            if start >= size or end < start:
+                raise ValueError
+            end = min(end, size - 1)
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        except ValueError:
+            raise HTTPException(status_code=416, detail="Invalid Range")
+    headers["Content-Length"] = str(end - start + 1)
+    return StreamingResponse(
+        iter_storage(storage, stored_path, start, end),
+        status_code=status,
+        headers=headers,
+        media_type=mime_type,
+    )
+
 
 def iter_storage(provider, key: str, start: int, end: int, chunk_size: int = 256 * 1024):
     try:

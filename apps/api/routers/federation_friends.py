@@ -19,6 +19,8 @@ from sqlalchemy.orm import Session
 
 from apps.api.deps import db_session
 from apps.api.infrastructure.federation import friendship
+from apps.api.infrastructure.federation import items as item_wire
+from apps.api.infrastructure.federation import library as library_wire
 from apps.api.infrastructure.federation import playlists as playlist_wire
 from apps.api.models import RemoteFriendship, RemoteInstance, User
 from apps.api.routers.federation import signed_instance
@@ -179,6 +181,8 @@ def receive_removal(
     target = _user_by_key(db, payload.to_key)
     row = _row(db, target.id, remote.instance_id, payload.from_key)
     playlist_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
+    library_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
+    item_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
     if row is not None:
         db.delete(row)
     db.commit()
@@ -195,6 +199,8 @@ def receive_block(
     target = _user_by_key(db, payload.to_key)
     row = _row(db, target.id, remote.instance_id, payload.from_key)
     playlist_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
+    library_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
+    item_wire.purge_pair(db, target.id, remote.instance_id, payload.from_key)
     if row is None:
         db.add(
             RemoteFriendship(

@@ -84,6 +84,7 @@ def _fake_instance(monkeypatch, instance_id="remote-alpha-1", name="Otra instanc
             "base_url": url.rstrip("/"),
             "name": name,
             "protocol": 1,
+            "features": ["signed-requests", "remote-audio"],
         }
 
     monkeypatch.setattr(discovery, "fetch_identity", fetch_identity)
@@ -105,7 +106,7 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["protocol"] == identity.PROTOCOL_VERSION == 5
+    assert payload["protocol"] == identity.PROTOCOL_VERSION == 10
     assert payload["federation"] is True
     assert len(payload["instance_id"]) == 32
     assert payload["discovery"] == "/.well-known/auralith"
@@ -113,6 +114,11 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
     assert "symmetric-pairing" in payload["features"]
     assert "signed-unpair" in payload["features"]
     assert "approved-pairing" in payload["features"]
+    assert "remote-audio" in payload["features"]
+    assert "remote-library" in payload["features"]
+    assert "remote-library-audio" in payload["features"]
+    assert "remote-items" in payload["features"]
+    assert "remote-profiles" in payload["features"]
     assert "secret" not in response.text.lower()
 
 
@@ -204,6 +210,8 @@ def test_pairing_shows_the_secret_only_once(federation, monkeypatch):
     assert created["status"] == "discovered"
     assert len(created["secret"]) >= 32
     assert created["instance_id"] == "remote-alpha-1"
+    # What the peer announced is recorded, so later phases can gate on it.
+    assert created["features"] == ["signed-requests", "remote-audio"]
 
     again = client.post(
         "/api/federation/instances", json={"url": "https://music.example"}

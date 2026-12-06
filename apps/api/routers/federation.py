@@ -8,6 +8,7 @@ A private instance (the default) exposes nothing: its discovery endpoint answers
 404 and signed requests are refused, so a stranger cannot even learn its id.
 """
 
+import json
 import logging
 import os
 import secrets
@@ -26,10 +27,14 @@ from apps.api.infrastructure.federation import client, discovery, identity, sign
 from apps.api.instance_settings import set_setting
 from apps.api.models import (
     FederationNonce,
+    FederationOutbox,
     PairingRequest,
+    RemoteAudioGrant,
     RemoteFriendship,
     RemoteInstance,
+    RemoteLibraryShare,
     RemotePlaylistShare,
+    SharedRemoteLibrary,
     SharedRemotePlaylist,
     User,
     normalize_utc,
@@ -43,6 +48,7 @@ router = APIRouter()
 # faster than a handshake is a misbehaving or hostile peer.
 verified_rate_limiter = SlidingWindowRateLimiter()
 VERIFY_LIMIT = 60
+VERIFY_LIMIT_ENV = "AURALITH_FEDERATION_REQUEST_LIMIT_PER_MINUTE"
 VERIFY_WINDOW_SECONDS = 60
 
 # Pairing is the only unauthenticated call, and it stores a row: it is limited per
@@ -110,6 +116,7 @@ def _serialize(remote: RemoteInstance) -> dict:
         "base_url": remote.base_url,
         "name": remote.name,
         "status": remote.status,
+        "features": identity.parse_features(remote.features),
         "has_secret": bool(remote.secret),
         "last_seen_at": (
             normalize_utc(remote.last_seen_at).isoformat() if remote.last_seen_at else None
@@ -123,6 +130,10 @@ def _serialize(remote: RemoteInstance) -> dict:
 def _status(db: Session) -> dict:
     remotes = db.scalars(select(RemoteInstance).order_by(RemoteInstance.id)).all()
     mode = identity.federation_mode(db)
+    pending_deliveries = (
+        db.scalar(select(func.count()).select_from(FederationOutbox)) or 0
+    )
+    next_delivery = db.scalar(select(func.min(FederationOutbox.next_attempt_at)))
     return {
         "mode": mode,
         "enabled": mode == identity.MODE_FEDERATED,
@@ -137,6 +148,13 @@ def _status(db: Session) -> dict:
                 select(PairingRequest).order_by(PairingRequest.id)
             ).all()
         ],
+        # Deliveries a peer could not take yet: retried in the background.
+        "outbox": {
+            "pending": int(pending_deliveries),
+            "next_attempt_at": (
+                normalize_utc(next_delivery).isoformat() if next_delivery else None
+            ),
+        },
     }
 
 
@@ -144,6 +162,14 @@ def _find(db: Session, instance_id: str) -> RemoteInstance | None:
     return db.scalar(
         select(RemoteInstance).where(RemoteInstance.instance_id == instance_id)
     )
+
+
+def _verify_limit() -> int:
+    try:
+        value = int(os.getenv(VERIFY_LIMIT_ENV, str(VERIFY_LIMIT)))
+    except ValueError:
+        return VERIFY_LIMIT
+    return max(1, value)
 
 
 def _pair_limit() -> int:
@@ -258,6 +284,10 @@ def _confirm_peer(db: Session, remote: RemoteInstance) -> tuple[bool, str]:
         return False, str(
             body.get("detail") or f"The other instance answered HTTP {status}"
         )
+    if isinstance(body.get("features"), list):
+        # A peer that predates features answers without the field; keep what
+        # discovery already taught us instead of wiping it.
+        remote.features = json.dumps(identity.clean_features(body["features"]))
     remote.status = "paired"
     remote.last_seen_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
@@ -427,6 +457,7 @@ def add_instance(
         db.add(remote)
     remote.base_url = found["base_url"]
     remote.name = found["name"]
+    remote.features = json.dumps(found.get("features") or [])
     if payload.secret:
         remote.secret = payload.secret
         remote.status = "discovered"
@@ -490,6 +521,26 @@ def remove_instance(
     db.execute(
         delete(SharedRemotePlaylist).where(
             SharedRemotePlaylist.instance_id == instance_id
+        )
+    )
+    db.execute(
+        delete(RemoteAudioGrant).where(
+            RemoteAudioGrant.instance_id == instance_id
+        )
+    )
+    db.execute(
+        delete(RemoteLibraryShare).where(
+            RemoteLibraryShare.instance_id == instance_id
+        )
+    )
+    db.execute(
+        delete(SharedRemoteLibrary).where(
+            SharedRemoteLibrary.instance_id == instance_id
+        )
+    )
+    db.execute(
+        delete(FederationOutbox).where(
+            FederationOutbox.instance_id == instance_id
         )
     )
     db.commit()
@@ -676,7 +727,9 @@ async def authenticated_sender(
     if not sender:
         raise HTTPException(status_code=401, detail="Signed request headers are missing")
     retry_after = verified_rate_limiter.check(
-        f"federation:{sender}", limit=VERIFY_LIMIT, window_seconds=VERIFY_WINDOW_SECONDS
+        f"federation:{sender}",
+        limit=_verify_limit(),
+        window_seconds=VERIFY_WINDOW_SECONDS,
     )
     if retry_after:
         raise HTTPException(
@@ -741,6 +794,7 @@ async def verify_instance(
         "instance_id": identity.instance_id(db),
         "name": identity.instance_name(),
         "protocol": identity.PROTOCOL_VERSION,
+        "features": identity.federation_features(),
     }
 
 
@@ -768,6 +822,15 @@ async def unpair_instance(
     )
     db.execute(
         delete(SharedRemotePlaylist).where(SharedRemotePlaylist.instance_id == sender)
+    )
+    db.execute(
+        delete(RemoteLibraryShare).where(RemoteLibraryShare.instance_id == sender)
+    )
+    db.execute(
+        delete(SharedRemoteLibrary).where(SharedRemoteLibrary.instance_id == sender)
+    )
+    db.execute(
+        delete(FederationOutbox).where(FederationOutbox.instance_id == sender)
     )
     db.commit()
     logger.info("Instance %s ended the pairing", sender)

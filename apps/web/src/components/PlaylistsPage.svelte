@@ -1,5 +1,5 @@
 <script>
-  import { assetUrl } from "../lib/format.js";
+  import { apiErrorMessage, assetUrl, formatTime } from "../lib/format.js";
 
   export let playlists;
   export let playlistName;
@@ -18,9 +18,22 @@
   export let remotePlaylistDetail = null;
   export let remotePlaylistsStatus = "";
   export let onOpenRemotePlaylist = () => {};
+  export let onPlayRemoteTrack = () => {};
   export let onRefreshRemotePlaylist = () => {};
   export let onForgetRemotePlaylist = () => {};
   export let onLoadRemoteShares = async () => ({ shares: [], remote_friends: [] });
+  export let remoteLibraries = [];
+  export let remoteLibraryDetail = null;
+  export let remoteLibrariesStatus = "";
+  export let onOpenRemoteLibrary = () => {};
+  export let onForgetRemoteLibrary = () => {};
+  export let onPlayRemoteLibraryTrack = () => {};
+  export let remoteItems = [];
+  export let remoteItemDetail = null;
+  export let remoteItemsStatus = "";
+  export let onOpenRemoteItem = () => {};
+  export let onForgetRemoteItem = () => {};
+  export let onPlayRemoteItemTrack = () => {};
   export let onShareRemote = async () => ({ shares: [] });
   export let onRevokeRemoteShare = async () => ({ shares: [] });
 
@@ -42,7 +55,7 @@
       remoteFriends = data.remote_friends || [];
       remoteShares = data.shares || [];
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -56,7 +69,7 @@
       remoteFriends = data.remote_friends || remoteFriends;
       shareHandle = "";
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     } finally {
       shareBusy = false;
     }
@@ -68,7 +81,7 @@
       const data = await onRevokeRemoteShare(sharePanel, share.share_id);
       remoteShares = data.shares || [];
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -91,7 +104,7 @@
     <button class="primary-upload" onclick={() => playlistName = ""}>Nueva playlist</button>
   </div>
   <div class="playlist-create-page">
-    <input bind:value={playlistName} placeholder="Nombre de la playlist" maxlength="200" />
+    <input bind:value={playlistName} placeholder="Nombre de la playlist" aria-label="Nombre de la nueva playlist" maxlength="200" />
     <button onclick={onCreatePlaylist}>Crear</button>
   </div>
   <form class="csv-import-form" onsubmit={onImportCsv}>
@@ -99,7 +112,7 @@
       <strong>Importar desde CSV</strong>
       <span>Se añadirán automáticamente solo coincidencias exactas.</span>
     </div>
-    <input bind:value={csvPlaylistName} maxlength="200" placeholder="Nombre de la playlist (opcional)" />
+    <input bind:value={csvPlaylistName} maxlength="200" placeholder="Nombre de la playlist (opcional)" aria-label="Nombre de la playlist para el CSV (opcional)" />
     <input type="file" accept=".csv,text/csv" required />
     <button type="submit" disabled={csvImporting}>
       {csvImporting ? "Importando…" : "Importar CSV"}
@@ -158,6 +171,7 @@
       </article>
     {/each}
   </div>
+  {#if remotePlaylistsStatus}<p class="error">{remotePlaylistsStatus}</p>{/if}
   {#if remotePlaylists.length}
     <div class="page-heading remote-heading">
       <div>
@@ -166,7 +180,6 @@
       </div>
       <span class="remote-readonly">Solo lectura</span>
     </div>
-    {#if remotePlaylistsStatus}<p class="remote-status">{remotePlaylistsStatus}</p>{/if}
     <div class="playlist-grid">
       {#each remotePlaylists as playlist (playlist.id)}
         <article class="playlist-card remote-card">
@@ -185,6 +198,60 @@
             class="playlist-card-play"
             onclick={() => onOpenRemotePlaylist(playlist)}
             aria-label={`Abrir playlist remota ${playlist.name}`}
+            title="Ver pistas"
+          >▶</button>
+        </article>
+      {/each}
+    </div>
+  {/if}
+  {#if remoteLibrariesStatus}<p class="error">{remoteLibrariesStatus}</p>{/if}
+  {#if remoteLibraries.length}
+    <div class="page-heading remote-heading">
+      <div>
+        <span>De otras instancias</span>
+        <h2>Bibliotecas de amigos</h2>
+      </div>
+      <span class="remote-readonly">Solo lectura</span>
+    </div>
+    <div class="playlist-grid">
+      {#each remoteLibraries as library (library.id)}
+        <article class="playlist-card remote-card">
+          <button class="playlist-card-open" onclick={() => onOpenRemoteLibrary(library)}>
+            <span>▤</span>
+            <strong>{library.owner.display_name}</strong>
+            <small>
+              {library.instance.name} · {library.track_count} pistas ·
+              {library.album_count} álbumes
+            </small>
+          </button>
+        </article>
+      {/each}
+    </div>
+  {/if}
+  {#if remoteItemsStatus}<p class="error">{remoteItemsStatus}</p>{/if}
+  {#if remoteItems.length}
+    <div class="page-heading remote-heading">
+      <div>
+        <span>De otras instancias</span>
+        <h2>Canciones y álbumes de amigos</h2>
+      </div>
+      <span class="remote-readonly">Solo lectura</span>
+    </div>
+    <div class="playlist-grid">
+      {#each remoteItems as item (item.id)}
+        <article class="playlist-card remote-card">
+          <button class="playlist-card-open" onclick={() => onOpenRemoteItem(item)}>
+            <span>{item.kind === "album" ? "▤" : "♪"}</span>
+            <strong>{item.name}</strong>
+            <small>
+              De {item.owner.display_name} · {item.instance.name} ·
+              {item.kind === "album" ? `${item.track_count} pistas` : "canción"}
+            </small>
+          </button>
+          <button
+            class="playlist-card-play"
+            onclick={() => onOpenRemoteItem(item)}
+            aria-label={`Abrir ${item.name}`}
             title="Ver pistas"
           >▶</button>
         </article>
@@ -217,7 +284,7 @@
       {:else}
         <p class="remote-status">Aún no tienes amigos en otras instancias.</p>
       {/if}
-      {#if shareError}<p class="remote-status">{shareError}</p>{/if}
+      {#if shareError}<p class="error">{shareError}</p>{/if}
       {#if remoteShares.length}
         <ul class="share-list">
           {#each remoteShares as share (share.share_id)}
@@ -240,7 +307,7 @@
           <strong>{remotePlaylistDetail.name}</strong>
           <span>
             De {remotePlaylistDetail.owner.display_name} ·
-            {remotePlaylistDetail.instance.name} · solo lectura
+            {remotePlaylistDetail.instance.name} · solo lectura{remotePlaylistDetail.can_stream ? " · audio desde la otra instancia" : ""}
           </span>
         </div>
         <div class="remote-detail-actions">
@@ -252,14 +319,109 @@
       {#if remotePlaylistDetail.tracks.length}
         <ol>
           {#each remotePlaylistDetail.tracks as track}
-            <li>
-              <strong>{track.title}</strong>
-              <span>{track.artist || "Artista desconocido"}{track.album ? ` · ${track.album}` : ""}</span>
+            <li class="remote-track">
+              <button
+                class="remote-track-play"
+                onclick={() => onPlayRemoteTrack(remotePlaylistDetail, track)}
+                disabled={!remotePlaylistDetail.can_stream}
+                aria-label={remotePlaylistDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
+                title={remotePlaylistDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
+              >▶</button>
+              <div>
+                <strong>{track.title}</strong>
+                <span>{track.artist || "Artista desconocido"}{track.album ? ` · ${track.album}` : ""}</span>
+              </div>
             </li>
           {/each}
         </ol>
       {:else}
         <p class="remote-status">Esta playlist no tiene pistas.</p>
+      {/if}
+    </section>
+  {/if}
+  {#if remoteLibraryDetail}
+    <section class="remote-detail" aria-live="polite">
+      <header>
+        <div>
+          <strong>Biblioteca de {remoteLibraryDetail.owner.display_name}</strong>
+          <span>
+            {remoteLibraryDetail.instance.name} · solo lectura ·
+            {remoteLibraryDetail.artist_count} artistas ·
+            {remoteLibraryDetail.album_count} álbumes{remoteLibraryDetail.can_stream ? " · audio desde la otra instancia" : ""}
+          </span>
+        </div>
+        <div class="remote-detail-actions">
+          <button onclick={() => onOpenRemoteLibrary(remoteLibraryDetail)}>↻ Actualizar</button>
+          <button onclick={() => onForgetRemoteLibrary(remoteLibraryDetail)}>Quitar</button>
+          <button onclick={() => (remoteLibraryDetail = null)} aria-label="Cerrar">×</button>
+        </div>
+      </header>
+      {#if remoteLibraryDetail.tracks.length}
+        <ol>
+          {#each remoteLibraryDetail.tracks as track (track.id)}
+            <li class="remote-track">
+              <button
+                class="remote-track-play"
+                onclick={() => onPlayRemoteLibraryTrack(remoteLibraryDetail, track)}
+                disabled={!remoteLibraryDetail.can_stream}
+                aria-label={remoteLibraryDetail.can_stream ? `Reproducir ${track.title}` : "El dueño no comparte el audio de esta biblioteca"}
+                title={remoteLibraryDetail.can_stream ? `Reproducir ${track.title}` : "El dueño no comparte el audio de esta biblioteca"}
+              >▶</button>
+              <div>
+                <strong>{track.title}</strong>
+                <span>
+                  {track.artist || "Artista desconocido"}{track.album ? ` · ${track.album}` : ""}{track.year ? ` · ${track.year}` : ""}
+                </span>
+              </div>
+            </li>
+          {/each}
+        </ol>
+        {#if remoteLibraryDetail.truncated}
+          <p class="remote-status">Se muestran las primeras {remoteLibraryDetail.tracks.length} pistas.</p>
+        {/if}
+      {:else}
+        <p class="remote-status">Esta biblioteca está vacía.</p>
+      {/if}
+    </section>
+  {/if}
+  {#if remoteItemDetail}
+    <section class="remote-detail" aria-live="polite">
+      <header>
+        <div>
+          <strong>{remoteItemDetail.name}</strong>
+          <span>
+            {remoteItemDetail.kind === "album" ? "Álbum" : "Canción"} de {remoteItemDetail.owner.display_name} ·
+            {remoteItemDetail.instance.name} · solo lectura{remoteItemDetail.can_stream ? " · audio desde la otra instancia" : ""}
+          </span>
+        </div>
+        <div class="remote-detail-actions">
+          <button onclick={() => onOpenRemoteItem(remoteItemDetail)}>↻ Actualizar</button>
+          <button onclick={() => onForgetRemoteItem(remoteItemDetail)}>Quitar</button>
+          <button onclick={() => (remoteItemDetail = null)} aria-label="Cerrar">×</button>
+        </div>
+      </header>
+      {#if remoteItemDetail.tracks.length}
+        <ol>
+          {#each remoteItemDetail.tracks as track (track.id)}
+            <li class="remote-track">
+              <button
+                class="remote-track-play"
+                onclick={() => onPlayRemoteItemTrack(remoteItemDetail, track)}
+                disabled={!remoteItemDetail.can_stream}
+                aria-label={remoteItemDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
+                title={remoteItemDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
+              >▶</button>
+              <div>
+                <strong>{track.title}</strong>
+                <span>
+                  {track.artist || "Artista desconocido"}{track.album ? ` · ${track.album}` : ""}{track.duration ? ` · ${formatTime(track.duration)}` : ""}
+                </span>
+              </div>
+            </li>
+          {/each}
+        </ol>
+      {:else}
+        <p class="remote-status">Este elemento no tiene pistas disponibles.</p>
       {/if}
     </section>
   {/if}

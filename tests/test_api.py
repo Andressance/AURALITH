@@ -647,7 +647,7 @@ def test_stream_redirects_to_a_signed_storage_url(monkeypatch):
     key = "redirect-stream.mp3"
     storage.upload(key, b"abcdef", "audio/mpeg")
     track_id = _track_for_stream(key, "redirect-stream")
-    import apps.api.routers.tracks as tracks_router
+    import apps.api.media as media_module
 
     class SigningStorage:
         def prefer(self, stored_path, label):
@@ -656,7 +656,9 @@ def test_stream_redirects_to_a_signed_storage_url(monkeypatch):
         def signed_url(self, stored_path, expires_in):
             return f"https://storage.example/{stored_path}?expires={expires_in}"
 
-    monkeypatch.setattr(tracks_router, "storage", SigningStorage())
+    # The stream response moved to the shared media helper so federation audio
+    # can reuse its Range handling.
+    monkeypatch.setattr(media_module, "storage", SigningStorage())
 
     response = client.get(
         f"/api/tracks/{track_id}/stream", follow_redirects=False
@@ -687,9 +689,9 @@ def test_stream_can_keep_streaming_through_the_api(monkeypatch):
     key = "switch-stream.mp3"
     storage.upload(key, b"abcdef", "audio/mpeg")
     track_id = _track_for_stream(key, "switch-stream")
-    import apps.api.routers.tracks as tracks_router
+    import apps.api.media as media_module
 
-    monkeypatch.setattr(tracks_router, "STORAGE_REDIRECTS", False)
+    monkeypatch.setattr(media_module, "STORAGE_REDIRECTS", False)
 
     response = client.get(f"/api/tracks/{track_id}/stream")
 

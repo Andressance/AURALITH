@@ -32,10 +32,10 @@ def _open(request: Request, timeout: int):
     return build_opener(_RejectRedirects()).open(request, timeout=timeout)
 
 
-def _read_body(response) -> dict:
+def _read_body(response, max_bytes: int = MAX_BODY_BYTES) -> dict:
     with response:
-        raw = response.read(MAX_BODY_BYTES + 1)
-    if len(raw) > MAX_BODY_BYTES:
+        raw = response.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise FederationClientError("The other instance answered too much data")
     if not raw:
         return {}
@@ -94,6 +94,7 @@ def post_signed(
     secret: str = "",
     instance_id: str = "",
     timeout: int = TIMEOUT_SECONDS,
+    max_bytes: int = MAX_BODY_BYTES,
 ) -> tuple[int, dict]:
     """POST a JSON body with the federation signature headers of this instance."""
     url = _check_target(base_url)
@@ -113,7 +114,7 @@ def post_signed(
         return error.code, _safe_error_body(error)
     except (URLError, OSError) as error:
         raise FederationClientError("Could not reach that instance") from error
-    return response.status, _read_body(response)
+    return response.status, _read_body(response, max_bytes)
 
 
 def _safe_error_body(error: HTTPError) -> dict:

@@ -28,18 +28,27 @@ from apps.api.routers import (
     devices,
     favorites,
     federation,
+    federation_audio,
     federation_friends,
+    federation_items,
+    federation_library,
+    federation_profiles,
     federation_playlists,
     friends,
     health,
+    item_shares,
     jams,
     maintenance,
     playlists,
+    remote_items,
+    remote_library,
     remote_playlists,
     stats,
     tracks,
     users,
 )
+from apps.api.infrastructure.federation import outbox as federation_outbox
+from apps.api.infrastructure.federation.audio import AccessLogFilter
 from apps.api.instance_settings import STORAGE_MODE_KEY, get_setting
 from apps.api.models import Track
 from apps.api.runtime import (
@@ -51,6 +60,9 @@ from apps.api.runtime import (
 )
 
 logger = logging.getLogger(__name__)
+# A granted audio URL is a bearer capability and travels in the path, so the
+# access log must not keep a working copy of it.
+logging.getLogger("uvicorn.access").addFilter(AccessLogFilter())
 
 try:
     with SessionLocal() as db:
@@ -105,6 +117,10 @@ apply_stored_storage_mode()
 if db_mirror is not None:
     db_mirror.start()
 
+# Failed federation deliveries are retried in the background, in order per peer.
+# An interval of 0 disables the worker (the live test suite drives it by hand).
+federation_outbox.start_worker()
+
 app = FastAPI(
     title="Auralith",
     version="1.3.0",
@@ -120,18 +136,33 @@ app.add_middleware(
         else None
     ),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
     # The backup download reads the server-chosen file name from this header.
     expose_headers=["Content-Disposition"],
 )
 request_rate_limiter = SlidingWindowRateLimiter()
+# One address may make this many API requests a minute. Configurable so a
+# test instance can run its whole two-server suite from loopback; production
+# keeps the default.
+DEFAULT_REQUEST_LIMIT = 300
+REQUEST_LIMIT_ENV = "AURALITH_RATE_LIMIT_PER_MINUTE"
+
+
+def _request_limit() -> int:
+    try:
+        value = int(os.getenv(REQUEST_LIMIT_ENV, str(DEFAULT_REQUEST_LIMIT)))
+    except ValueError:
+        return DEFAULT_REQUEST_LIMIT
+    return max(1, value)
 
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip = get_client_ip(request)
-    retry_after = request_rate_limiter.check(f"api:{client_ip}", limit=300, window_seconds=60)
+    retry_after = request_rate_limiter.check(
+        f"api:{client_ip}", limit=_request_limit(), window_seconds=60
+    )
     if retry_after:
         return JSONResponse(
             status_code=429,
@@ -181,16 +212,23 @@ async def database_pool_timeout(request: Request, error: DatabaseTimeoutError):
 
 app.include_router(health.router)
 app.include_router(federation.router)
+app.include_router(federation_audio.router)
 app.include_router(federation_friends.router)
+app.include_router(federation_items.router)
+app.include_router(federation_library.router)
+app.include_router(federation_profiles.router)
 app.include_router(federation_playlists.router)
 app.include_router(friends.router)
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(tracks.router)
 app.include_router(playlists.router)
+app.include_router(remote_library.router)
 app.include_router(remote_playlists.router)
 app.include_router(jams.router)
 app.include_router(devices.router)
 app.include_router(favorites.router)
+app.include_router(item_shares.router)
+app.include_router(remote_items.router)
 app.include_router(stats.router)
 app.include_router(maintenance.router)

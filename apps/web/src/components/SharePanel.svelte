@@ -19,7 +19,7 @@
   </div>
   <p class="share-hint">Quien tenga acceso la verá en su biblioteca y podrá reproducirla. Con “Puede editar” también añade y quita canciones; el título, la portada y los accesos siguen siendo tuyos.</p>
   <form onsubmit={onShare}>
-    <input bind:value={shareUsername} placeholder="Usuario" maxlength="63" />
+    <input bind:value={shareUsername} placeholder="Usuario" aria-label="Usuario" maxlength="63" />
     <select bind:value={shareRole} aria-label="Permiso">
       <option value="viewer">Solo lectura</option>
       <option value="editor">Puede editar</option>

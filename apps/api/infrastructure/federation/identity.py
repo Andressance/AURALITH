@@ -10,6 +10,7 @@ profile page. That choice is stored too, so it beats the environment: the env
 variable is only the starting point of a fresh install.
 """
 
+import json
 import os
 import secrets
 import uuid
@@ -34,7 +35,31 @@ FEDERATION_MODE_KEY = "federation_mode"
 # 4 makes an unsolicited pairing wait for the receiving owner's approval, so a
 # fake instance can no longer turn itself into a peer and churn the table.
 # 5 adds the signed read-only remote-playlist endpoints.
-PROTOCOL_VERSION = 5
+# 6 adds the signed audio-grant endpoint and the tokenized stream it points at.
+# 7 adds opt-in read-only remote libraries, fetched on demand and never copied.
+# 8 adds per-track audio for a granted library, with its own owner switch.
+# 9 adds sharing one track or one album on its own, with its own audio grant.
+# 10 adds a remote friend's profile, with per-user visibility and statistics.
+PROTOCOL_VERSION = 10
+
+# What this instance announces. A peer records this list, so an action the other
+# side does not speak is never offered instead of failing with a 404.
+FEDERATION_FEATURES = (
+    "signed-requests",
+    "replay-protection",
+    "symmetric-pairing",
+    "signed-unpair",
+    "remote-friends",
+    "remote-playlists",
+    "approved-pairing",
+    "remote-audio",
+    "remote-library",
+    "remote-library-audio",
+    "remote-items",
+    "remote-profiles",
+)
+FEATURE_LIMIT = 32
+FEATURE_NAME_LIMIT = 64
 
 MODE_PRIVATE = "private"
 MODE_FEDERATED = "federated"
@@ -135,6 +160,40 @@ def user_federation_key(db: "Session", user) -> str:
     raise RuntimeError("Could not assign a federation key")
 
 
+def federation_features() -> list[str]:
+    """The features this instance speaks, in the order peers should read them."""
+    return list(FEDERATION_FEATURES)
+
+
+def clean_features(values) -> list[str]:
+    """Sanitise a feature list a peer announced, whatever it sent."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        name = value.strip()[:FEATURE_NAME_LIMIT]
+        if name and name not in cleaned:
+            cleaned.append(name)
+        if len(cleaned) >= FEATURE_LIMIT:
+            break
+    return cleaned
+
+
+def parse_features(raw: str | None) -> list[str]:
+    """Read back the JSON list stored on ``RemoteInstance.features``."""
+    try:
+        return clean_features(json.loads(raw or "[]"))
+    except (TypeError, ValueError):
+        return []
+
+
+def supports(remote, feature: str) -> bool:
+    """Whether another instance announced a feature when it was last seen."""
+    return feature in parse_features(getattr(remote, "features", None))
+
+
 def public_identity(db: "Session") -> dict:
     """What another instance may learn without pairing: no secret, ever."""
     enabled = federation_enabled(db)
@@ -143,17 +202,5 @@ def public_identity(db: "Session") -> dict:
         "instance_id": instance_id(db),
         "name": instance_name(),
         "federation": enabled,
-        "features": (
-            [
-                "signed-requests",
-                "replay-protection",
-                "symmetric-pairing",
-                "signed-unpair",
-                "remote-friends",
-        "remote-playlists",
-                "approved-pairing",
-            ]
-            if enabled
-            else []
-        ),
+        "features": federation_features() if enabled else [],
     }

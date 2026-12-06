@@ -7,7 +7,8 @@
 
   const WEEKDAYS = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
   const MONTHS = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
-  const COLORS = ["#b58aff", "#8256ff", "#5a35c9", "#9c78ff", "#6a3ff0", "#3b2a6e"];
+  // Categorical keys, not six purples: adjacent slices must be tellable apart.
+  const COLORS = ["#8256ff", "#3fbfa8", "#e0a33e", "#e07a8a", "#6f9be0"];
 
   function formatValue(value) {
     if (widget.metric === "plays") {

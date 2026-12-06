@@ -18,7 +18,7 @@
     </div>
   </div>
   <form class="invitation-form" onsubmit={onCreateInvitation}>
-    <input bind:value={invitationName} maxlength="100" placeholder="Nombre del invitado (opcional)" />
+    <input bind:value={invitationName} maxlength="100" placeholder="Nombre del invitado (opcional)" aria-label="Nombre del invitado (opcional)" />
     <button type="submit">Crear invitación</button>
   </form>
   {#if invitationCode}

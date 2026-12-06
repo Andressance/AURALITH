@@ -13,6 +13,7 @@
   export let onOpenPlaylistPicker;
   export let onFavorite;
   export let onDelete;
+  export let onShare = () => {};
   export let onToggleSelection;
   export let onDragStart;
   export let onDragEnd;
@@ -52,6 +53,7 @@
         <button onclick={() => onEnqueue(track, true)} aria-label="Reproducir después" title="Reproducir después">⏭</button>
         <button onclick={() => onEnqueue(track)} aria-label="Añadir a la cola" title="Añadir a la cola">↗</button>
         <button onclick={() => onOpenPlaylistPicker(track.id)} aria-label="Añadir a playlist" title="Añadir a playlist">＋</button>
+        <button onclick={() => onShare(track)} aria-label={`Compartir ${text(track.title, "canción")} con un amigo de otra instancia`} title="Compartir con un amigo de otra instancia">⤴</button>
         <button onclick={() => onFavorite(track)} aria-label="Favorito" title="Favorito">♥</button>
         <button onclick={() => onDelete(track)} aria-label="Eliminar" title="Eliminar">×</button>
       </div>

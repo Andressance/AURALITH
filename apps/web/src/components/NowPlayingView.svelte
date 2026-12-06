@@ -22,6 +22,8 @@
   export let onToggleQueue;
   export let onToggleFavorite;
   export let onOpenArtist;
+  // Remote tracks are not favorites on this instance.
+  export let canFavorite = true;
 
   let dragOffset = 0;
   let dragStart = null;
@@ -114,10 +116,11 @@
           class="np-favorite"
           class:active={favorite}
           onclick={onToggleFavorite}
+          disabled={!canFavorite}
           aria-pressed={favorite}
-          aria-label={favorite ? "Quitar de favoritos" : "Añadir a favoritos"}
-          title={favorite ? "Quitar de favoritos" : "Añadir a favoritos"}
-        >{favorite ? "✓" : "♡"}</button>
+          aria-label={canFavorite ? (favorite ? "Quitar de favoritos" : "Añadir a favoritos") : "No disponible para pistas de otras instancias"}
+          title={canFavorite ? (favorite ? "Quitar de favoritos" : "Añadir a favoritos") : "No disponible para pistas de otras instancias"}
+        >{canFavorite && favorite ? "✓" : "♡"}</button>
       </div>
 
       <div class="np-timeline">

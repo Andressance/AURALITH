@@ -1,10 +1,11 @@
 <script>
   import { tick } from "svelte";
-  import { API_BASE, assetUrl, text } from "./lib/format.js";
+  import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, searchLibrary } from "./lib/library.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
+  import ItemSharePanel from "./components/ItemSharePanel.svelte";
   import JamPage from "./components/JamPage.svelte";
   import LoginView from "./components/LoginView.svelte";
   import NowPlayingView from "./components/NowPlayingView.svelte";
@@ -14,6 +15,7 @@
   import PlaylistView from "./components/PlaylistView.svelte";
   import ProfilePage from "./components/ProfilePage.svelte";
   import QueuePanel from "./components/QueuePanel.svelte";
+  import RemoteProfilePanel from "./components/RemoteProfilePanel.svelte";
   import SearchResults from "./components/SearchResults.svelte";
   import SelectionBar from "./components/SelectionBar.svelte";
   import SharePanel from "./components/SharePanel.svelte";
@@ -43,6 +45,12 @@
   let remoteTargetId = null;
   let showDevicesPanel = false;
   let pendingLoad = null;
+  let pendingRemoteSeek = null;
+  // A grant expiring mid-track is normal: ask for a fresh one every time. Only a
+  // burst of failures (a track the source stopped sharing) stops after three, and
+  // a successful play resets the guard, so a long track never runs out of retries.
+  let remoteRetryCount = 0;
+  let remoteRetryWindowStart = 0;
   const deviceId = (() => {
     try {
       const stored = sessionStorage.getItem("auralith_device_id");
@@ -177,6 +185,7 @@
   let friendsBusy = false;
   let friendsStatus = "";
   let friendUsername = "";
+  let libraryShares = [];
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -306,7 +315,14 @@
     profileUsername = profile.username;
     authenticated = true;
     await loadFriends();
-    await Promise.all([loadTracks(), loadPlaylists(), loadFavorites(), loadRemotePlaylists()]);
+    await Promise.all([
+      loadTracks(),
+      loadPlaylists(),
+      loadFavorites(),
+      loadRemotePlaylists(),
+      loadRemoteLibraries(),
+      loadRemoteItems()
+    ]);
     if (profile.role === "owner") {
       await loadOwnerUsers();
       await loadStorageSettings();
@@ -468,6 +484,17 @@
       // An instance without the friendships table hides the section.
       friends = null;
     }
+    await loadLibraryShares();
+  }
+
+  async function loadLibraryShares() {
+    try {
+      const payload = await api("/api/remote-library/shares");
+      libraryShares = payload.shares || [];
+    } catch {
+      // Older instances without the endpoint simply show no shared libraries.
+      libraryShares = [];
+    }
   }
 
   async function friendAction(path, options = {}, message = "") {
@@ -476,7 +503,77 @@
     friendsStatus = "";
     try {
       friends = await api(path, options);
+      await loadLibraryShares();
       friendsStatus = message;
+    } catch (cause) {
+      friendsStatus = cause.message;
+    } finally {
+      friendsBusy = false;
+    }
+  }
+
+  async function shareLibraryWithRemote(friend) {
+    const host = friend.user.instance_url;
+    if (friendsBusy || !host) return;
+    friendsBusy = true;
+    friendsStatus = "";
+    try {
+      const payload = await api("/api/remote-library/shares", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handle: `${friend.user.username}@${host}` })
+      });
+      libraryShares = payload.shares || [];
+      friendsStatus = `Biblioteca compartida con ${friend.user.display_name} en solo lectura.`;
+    } catch (cause) {
+      friendsStatus = cause.message;
+    } finally {
+      friendsBusy = false;
+    }
+  }
+
+  async function toggleLibraryAudio(friend) {
+    const share = libraryShares.find(
+      (row) =>
+        row.user.key === friend.user.key &&
+        row.user.instance_id === friend.user.instance_id
+    );
+    if (!share || friendsBusy) return;
+    friendsBusy = true;
+    friendsStatus = "";
+    try {
+      const payload = await api(`/api/remote-library/shares/${share.share_id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow_audio: !share.allow_audio })
+      });
+      libraryShares = payload.shares || [];
+      friendsStatus = share.allow_audio
+        ? `${friend.user.display_name} ya no puede reproducir tu biblioteca.`
+        : `${friend.user.display_name} puede reproducir tu biblioteca desde su instancia.`;
+    } catch (cause) {
+      friendsStatus = cause.message;
+    } finally {
+      friendsBusy = false;
+    }
+  }
+
+  async function revokeLibraryShare(friend) {
+    const share = libraryShares.find(
+      (row) =>
+        row.user.key === friend.user.key &&
+        row.user.instance_id === friend.user.instance_id
+    );
+    if (!share || friendsBusy) return;
+    if (!window.confirm(`¿Dejar de compartir tu biblioteca con ${friend.user.display_name}?`)) return;
+    friendsBusy = true;
+    friendsStatus = "";
+    try {
+      const payload = await api(`/api/remote-library/shares/${share.share_id}`, {
+        method: "DELETE"
+      });
+      libraryShares = payload.shares || [];
+      friendsStatus = `${friend.user.display_name} ya no puede ver tu biblioteca.`;
     } catch (cause) {
       friendsStatus = cause.message;
     } finally {
@@ -536,6 +633,48 @@
     await friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "POST" }, `${row.user.display_name} está bloqueado.`);
   }
 
+  let remoteProfileTarget = null;
+  let remoteProfileData = null;
+  let remoteProfileError = "";
+  let remoteProfileBusy = false;
+  let remoteProfileStatus = "";
+
+  async function openRemoteProfile(friend) {
+    remoteProfileTarget = friend;
+    remoteProfileData = null;
+    remoteProfileError = "";
+    try {
+      const result = await api(`/api/friends/remote/${friend.request_id}/profile`);
+      if (remoteProfileTarget === friend) remoteProfileData = result;
+    } catch (cause) {
+      if (remoteProfileTarget === friend) remoteProfileError = apiErrorMessage(cause);
+    }
+  }
+
+  function closeRemoteProfile() {
+    remoteProfileTarget = null;
+    remoteProfileData = null;
+    remoteProfileError = "";
+  }
+
+  async function saveRemoteProfile(visibility, showStats) {
+    if (remoteProfileBusy) return;
+    remoteProfileBusy = true;
+    remoteProfileStatus = "";
+    try {
+      profile = await api("/api/profile/remote", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ visibility, show_stats: showStats })
+      });
+      remoteProfileStatus = "Preferencias de perfil remoto guardadas.";
+    } catch (cause) {
+      remoteProfileStatus = apiErrorMessage(cause);
+    } finally {
+      remoteProfileBusy = false;
+    }
+  }
+
   async function removeFriend(account) {
     if (!window.confirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`)) return;
     await friendAction(`/api/friends/${account.id}`, { method: "DELETE" }, `${account.display_name} ya no es tu amigo.`);
@@ -559,13 +698,13 @@
     playlists = await api("/api/playlists");
   }
 
-  async function loadRemotePlaylists() {
+  async function loadRemotePlaylists({ keepStatus = false } = {}) {
     try {
       remotePlaylists = await api("/api/remote-playlists");
-      remotePlaylistsStatus = "";
+      if (!keepStatus) remotePlaylistsStatus = "";
     } catch (cause) {
       remotePlaylists = [];
-      remotePlaylistsStatus = cause.message;
+      remotePlaylistsStatus = apiErrorMessage(cause);
     }
   }
 
@@ -574,7 +713,7 @@
     try {
       remotePlaylistDetail = await api(`/api/remote-playlists/${playlist.id}`);
     } catch (cause) {
-      remotePlaylistsStatus = cause.message;
+      remotePlaylistsStatus = apiErrorMessage(cause);
     }
   }
 
@@ -586,9 +725,11 @@
       });
       await loadRemotePlaylists();
     } catch (cause) {
-      remotePlaylistsStatus = cause.message;
+      remotePlaylistsStatus = apiErrorMessage(cause);
       remotePlaylistDetail = null;
-      await loadRemotePlaylists();
+      // The card may be gone now (a revoked playlist is purged), but the reason
+      // must stay on screen instead of being cleared by the reload.
+      await loadRemotePlaylists({ keepStatus: true });
     }
   }
 
@@ -616,8 +757,168 @@
       remotePlaylistDetail = null;
       await loadRemotePlaylists();
     } catch (cause) {
-      remotePlaylistsStatus = cause.message;
+      remotePlaylistsStatus = apiErrorMessage(cause);
     }
+  }
+
+  let remoteLibraries = [];
+  let remoteLibraryDetail = null;
+  let remoteLibrariesStatus = "";
+
+  async function loadRemoteLibraries({ keepStatus = false } = {}) {
+    try {
+      remoteLibraries = await api("/api/remote-library");
+      if (!keepStatus) remoteLibrariesStatus = "";
+    } catch (cause) {
+      remoteLibraries = [];
+      remoteLibrariesStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function openRemoteLibrary(library) {
+    remoteLibrariesStatus = "";
+    try {
+      remoteLibraryDetail = await api(`/api/remote-library/${library.id}`);
+      await loadRemoteLibraries();
+    } catch (cause) {
+      remoteLibrariesStatus = apiErrorMessage(cause);
+      remoteLibraryDetail = null;
+      // The card may be gone now (a revoked or unpaired library is purged), but
+      // the reason must stay on screen instead of being cleared by the reload.
+      await loadRemoteLibraries({ keepStatus: true });
+    }
+  }
+
+  async function forgetRemoteLibrary(library) {
+    try {
+      await api(`/api/remote-library/${library.id}`, { method: "DELETE" });
+      remoteLibraryDetail = null;
+      await loadRemoteLibraries();
+    } catch (cause) {
+      remoteLibrariesStatus = apiErrorMessage(cause);
+    }
+  }
+
+  let remoteItems = [];
+  let remoteItemDetail = null;
+  let remoteItemsStatus = "";
+
+  async function loadRemoteItems({ keepStatus = false } = {}) {
+    try {
+      remoteItems = await api("/api/remote-items");
+      if (!keepStatus) remoteItemsStatus = "";
+    } catch (cause) {
+      remoteItems = [];
+      remoteItemsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function openRemoteItem(item) {
+    remoteItemsStatus = "";
+    try {
+      remoteItemDetail = await api(`/api/remote-items/${item.id}`);
+      await loadRemoteItems();
+    } catch (cause) {
+      remoteItemsStatus = apiErrorMessage(cause);
+      remoteItemDetail = null;
+      // The card may be gone now (a revoked item is purged), but the reason
+      // must stay on screen instead of being cleared by the reload.
+      await loadRemoteItems({ keepStatus: true });
+    }
+  }
+
+  async function forgetRemoteItem(item) {
+    try {
+      await api(`/api/remote-items/${item.id}`, { method: "DELETE" });
+      remoteItemDetail = null;
+      await loadRemoteItems();
+    } catch (cause) {
+      remoteItemsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  let itemShareTarget = null;
+  let itemShareFriends = [];
+  let itemShares = [];
+  let itemShareBusy = false;
+  let itemShareError = "";
+  let itemShareNotice = "";
+
+  async function openItemShare(target) {
+    itemShareTarget = target;
+    itemShareFriends = [];
+    itemShares = [];
+    itemShareBusy = false;
+    itemShareError = "";
+    itemShareNotice = "";
+    try {
+      const payload = await api("/api/remote-item-shares");
+      itemShareFriends = payload.remote_friends || [];
+      itemShares = payload.shares || [];
+    } catch (cause) {
+      itemShareError = apiErrorMessage(cause);
+    }
+  }
+
+  async function shareRemoteItem(friend) {
+    if (!itemShareTarget || itemShareBusy) return;
+    if (!friend.instance_url) {
+      itemShareError = "Esa instancia no anuncia una URL pública.";
+      return;
+    }
+    itemShareBusy = true;
+    itemShareError = "";
+    itemShareNotice = "";
+    try {
+      const body = {
+        handle: `${friend.username}@${friend.instance_url}`,
+        kind: itemShareTarget.kind
+      };
+      if (itemShareTarget.kind === "track") {
+        body.track_id = itemShareTarget.track_id;
+      } else {
+        body.album = itemShareTarget.album;
+        body.artist = itemShareTarget.artist;
+      }
+      await api("/api/remote-item-shares", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      itemShareNotice = `Compartido con ${friend.display_name}.`;
+      const payload = await api("/api/remote-item-shares");
+      itemShares = payload.shares || [];
+    } catch (cause) {
+      itemShareError = apiErrorMessage(cause);
+    } finally {
+      itemShareBusy = false;
+    }
+  }
+
+  async function revokeItemShare(share) {
+    if (itemShareBusy) return;
+    itemShareBusy = true;
+    itemShareError = "";
+    itemShareNotice = "";
+    try {
+      const payload = await api(`/api/remote-item-shares/${share.share_id}`, {
+        method: "DELETE"
+      });
+      itemShares = payload.shares || [];
+      itemShareNotice = `Dejaste de compartir ${share.name}.`;
+    } catch (cause) {
+      itemShareError = apiErrorMessage(cause);
+    } finally {
+      itemShareBusy = false;
+    }
+  }
+
+  function closeItemShare() {
+    itemShareTarget = null;
+    itemShareFriends = [];
+    itemShares = [];
+    itemShareError = "";
+    itemShareNotice = "";
   }
 
   async function loadFavorites() {
@@ -797,6 +1098,170 @@
     if (detail.tracks?.length) {
       play(detail.tracks[0]);
     }
+  }
+
+  // Remote tracks are played from a short-lived grant the source mints for this
+  // browser. Nothing is downloaded or added to the local library.
+  async function playRemoteTrack(playlist, track) {
+    if (jamCode) {
+      error = "No puedes reproducir audio remoto dentro de una jam.";
+      return;
+    }
+    if (playlist.can_stream === false) {
+      error = "La otra instancia no anuncia reproducción de audio.";
+      return;
+    }
+    error = "";
+    try {
+      const grant = await api(
+        `/api/remote-playlists/${playlist.id}/tracks/${track.id}/stream-url`,
+        { method: "POST" }
+      );
+      const remoteTrack = {
+        id: `remote:${playlist.id}:${track.id}`,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        duration: track.duration,
+        cover_url: null,
+        stream_url: grant.stream_url,
+        remote: {
+          playlist_id: playlist.id,
+          track_id: track.id,
+          playlist_name: playlist.name
+        }
+      };
+      playbackQueue = [remoteTrack];
+      await play(remoteTrack);
+    } catch (cause) {
+      error = cause.message;
+    }
+  }
+
+  async function playRemoteLibraryTrack(library, track) {
+    if (jamCode) {
+      error = "No puedes reproducir audio remoto dentro de una jam.";
+      return;
+    }
+    if (library.can_stream === false) {
+      error = "El dueño no comparte el audio de esa biblioteca.";
+      return;
+    }
+    error = "";
+    try {
+      const grant = await api(
+        `/api/remote-library/${library.id}/tracks/${track.id}/stream-url`,
+        { method: "POST" }
+      );
+      const remoteTrack = {
+        id: `remote-library:${library.id}:${track.id}`,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        duration: track.duration,
+        cover_url: null,
+        stream_url: grant.stream_url,
+        remote: {
+          library_id: library.id,
+          track_id: track.id,
+          library_name: `Biblioteca de ${library.owner.display_name}`
+        }
+      };
+      playbackQueue = [remoteTrack];
+      await play(remoteTrack);
+    } catch (cause) {
+      error = cause.message;
+    }
+  }
+
+  async function playRemoteItemTrack(item, track) {
+    if (jamCode) {
+      error = "No puedes reproducir audio remoto dentro de una jam.";
+      return;
+    }
+    if (item.can_stream === false) {
+      error = "La otra instancia no anuncia reproducción de audio.";
+      return;
+    }
+    error = "";
+    try {
+      const grant = await api(
+        `/api/remote-items/${item.id}/tracks/${track.id}/stream-url`,
+        { method: "POST" }
+      );
+      const remoteTrack = {
+        id: `remote-item:${item.id}:${track.id}`,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        duration: track.duration,
+        cover_url: null,
+        stream_url: grant.stream_url,
+        remote: {
+          item_id: item.id,
+          track_id: track.id,
+          item_name: item.name
+        }
+      };
+      playbackQueue = [remoteTrack];
+      await play(remoteTrack);
+    } catch (cause) {
+      error = cause.message;
+    }
+  }
+
+  async function refreshRemoteStream(track) {
+    if (!track?.remote) return false;
+    const resumeAt = Number(audio?.currentTime) || 0;
+    const endpoint = track.remote.playlist_id
+      ? `/api/remote-playlists/${track.remote.playlist_id}/tracks/${track.remote.track_id}/stream-url`
+      : track.remote.library_id
+        ? `/api/remote-library/${track.remote.library_id}/tracks/${track.remote.track_id}/stream-url`
+        : `/api/remote-items/${track.remote.item_id}/tracks/${track.remote.track_id}/stream-url`;
+    try {
+      const grant = await api(endpoint, { method: "POST" });
+      const updated = { ...track, stream_url: grant.stream_url };
+      playbackQueue = playbackQueue.map((item) =>
+        item.id === track.id ? updated : item
+      );
+      pendingRemoteSeek = { id: track.id, position: resumeAt };
+      currentTrack = updated;
+      await tick();
+      if (!audio) return true;
+      audio.volume = volume;
+      audio.load();
+      try {
+        await audio.play();
+      } catch {
+        isPlaying = false;
+      }
+      return true;
+    } catch (cause) {
+      error = cause.message;
+      return false;
+    }
+  }
+
+  async function handleAudioError() {
+    isPlaying = false;
+    const track = currentTrack;
+    if (!track?.remote) {
+      error = "No se pudo reproducir la canción";
+      return;
+    }
+    // A grant expires while paused, seeking or buffering: ask for a fresh one and
+    // resume. A track the source stopped sharing must fail once, not in a loop.
+    const now = Date.now();
+    if (now - remoteRetryWindowStart > 30000) {
+      remoteRetryWindowStart = now;
+      remoteRetryCount = 0;
+    }
+    if (remoteRetryCount >= 3) {
+      error = "La pista remota ya no está disponible.";
+      return;
+    }
+    remoteRetryCount += 1;
+    await refreshRemoteStream(track);
   }
 
   async function addToSelectedPlaylist(track) {
@@ -1004,7 +1469,7 @@
     try {
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
       playlistShares = [];
     }
   }
@@ -1030,7 +1495,7 @@
       shareUsername = "";
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -1040,7 +1505,7 @@
       await api(`/api/playlists/${sharePanelPlaylistId}/shares/${accountId}`, { method: "DELETE" });
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -1054,7 +1519,7 @@
       });
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -1069,7 +1534,7 @@
       });
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
-      shareError = cause.message;
+      shareError = apiErrorMessage(cause);
     }
   }
 
@@ -1381,6 +1846,9 @@
     playerVisible = true;
     progress = 0;
     duration = 0;
+    remoteRetryCount = 0;
+    remoteRetryWindowStart = 0;
+    pendingRemoteSeek = null;
     recordPlay(track);
     updateMediaSession(track);
     await tick();
@@ -1698,6 +2166,12 @@
       case "handoff":
         // The device that wants the music takes over: send it our track and stop here.
         if (!currentTrack || !audio) break;
+        if (currentTrack.remote) {
+          // A remote URL is a short-lived grant for this browser; handing it to
+          // another device would give it an expiring link. The track stays here.
+          error = "Las pistas de otras instancias no se pueden transferir.";
+          break;
+        }
         sendRelay(from, { cmd: "load", track: currentTrack, position: audio.currentTime, playing: !audio.paused });
         audio.pause();
         break;
@@ -1709,7 +2183,7 @@
 
   async function loadRemote(message) {
     const track = message.track;
-    if (!track?.stream_url) return;
+    if (!track?.stream_url || track.remote) return;
     if (currentTrack?.id === track.id && audio) {
       audio.currentTime = Number(message.position) || 0;
       if (message.playing) audio.play();
@@ -1774,7 +2248,9 @@
   }
 
   function recordPlay(track) {
-    if (!track?.id) return;
+    // Remote tracks belong to another instance: they must not enter the local
+    // play counts, favorites or listening history.
+    if (!track?.id || track.remote) return;
     playCounts = { ...playCounts, [track.id]: (playCounts[track.id] || 0) + 1 };
     try {
       localStorage.setItem("auralith_play_counts", JSON.stringify(playCounts));
@@ -1783,6 +2259,10 @@
 
   async function toggleCurrentFavorite() {
     if (!currentTrack) return;
+    if (currentTrack.remote) {
+      error = "Las pistas de otras instancias no se guardan en favoritos.";
+      return;
+    }
     const isFavorite = favorites.some((item) => item.id === currentTrack.id);
     try {
       await (isFavorite ? unfavorite(currentTrack) : favorite(currentTrack));
@@ -1877,7 +2357,9 @@
   // Listening time is measured from the media element, so seeks and buffering do not
   // count as minutes. One report is sent per track session.
   function trackListening(element) {
-    if (!currentTrack || element.paused) return;
+    // Listening time is reported to this instance only; a remote track counts
+    // on the instance that owns it, not here.
+    if (!currentTrack || currentTrack.remote || element.paused) return;
     if (!listenedTrack || listenedTrack.id !== currentTrack.id) {
       flushListening();
       listenedTrack = currentTrack;
@@ -1897,7 +2379,7 @@
     listenedSeconds = 0;
     listenedAt = 0;
     // Very short previews are noise, and the API rejects them anyway.
-    if (!track || seconds < 5) return Promise.resolve();
+    if (!track || track.remote || seconds < 5) return Promise.resolve();
     const headers = new Headers({ "Content-Type": "application/json" });
     if (sessionToken) headers.set("Authorization", `Bearer ${sessionToken}`);
     return fetch(`${API_BASE}/api/stats/plays`, {
@@ -2045,6 +2527,14 @@
           onRemoveRemoteFriend={removeRemoteFriend}
           onBlockRemoteFriend={blockRemoteFriend}
           onUnblockRemoteFriend={unblockRemoteFriend}
+          onOpenRemoteProfile={openRemoteProfile}
+          onSaveRemoteProfile={saveRemoteProfile}
+          {remoteProfileBusy}
+          {remoteProfileStatus}
+          {libraryShares}
+          onShareLibrary={shareLibraryWithRemote}
+          onRevokeLibraryShare={revokeLibraryShare}
+          onToggleLibraryAudio={toggleLibraryAudio}
           onDownloadBackup={downloadBackup}
           onRestoreBackup={restoreBackup}
           onExportHistory={exportListeningHistory}
@@ -2070,6 +2560,7 @@
           onSelectPlaylist={selectPlaylist}
           onToggleLibrary={togglePlaylistLibrary}
           onPlayPlaylist={playPlaylist}
+          onPlayRemoteTrack={playRemoteTrack}
           {remotePlaylists}
           {remotePlaylistDetail}
           {remotePlaylistsStatus}
@@ -2079,11 +2570,40 @@
           onLoadRemoteShares={loadRemoteShares}
           onShareRemote={sharePlaylistWithRemote}
           onRevokeRemoteShare={revokeRemotePlaylistShare}
+          {remoteLibraries}
+          {remoteLibraryDetail}
+          {remoteLibrariesStatus}
+          onOpenRemoteLibrary={openRemoteLibrary}
+          onForgetRemoteLibrary={forgetRemoteLibrary}
+          onPlayRemoteLibraryTrack={playRemoteLibraryTrack}
+          {remoteItems}
+          {remoteItemDetail}
+          {remoteItemsStatus}
+          onOpenRemoteItem={openRemoteItem}
+          onForgetRemoteItem={forgetRemoteItem}
+          onPlayRemoteItemTrack={playRemoteItemTrack}
         />
       {/if}
       {#if uploadQueue.length}
         <UploadPanel {uploadQueue} {uploading} {uploadProgress} onClose={() => uploadQueue = []} />
       {/if}
+      <ItemSharePanel
+        target={itemShareTarget}
+        friends={itemShareFriends}
+        shares={itemShares}
+        busy={itemShareBusy}
+        error={itemShareError}
+        notice={itemShareNotice}
+        onShare={shareRemoteItem}
+        onRevoke={revokeItemShare}
+        onClose={closeItemShare}
+      />
+      <RemoteProfilePanel
+        target={remoteProfileTarget}
+        data={remoteProfileData}
+        status={remoteProfileError}
+        onClose={closeRemoteProfile}
+      />
       {#if activeView === "library"}
         <header class="topbar">
           <label class="search-box">
@@ -2138,6 +2658,7 @@
           onDragStart={startTrackDrag}
           onDragEnd={endTrackDrag}
           onOpenArtist={openArtist}
+          onShare={(track) => openItemShare({ kind: "track", track_id: track.id, name: track.title })}
         />
       {:else if activeView === "stats"}
         <DashboardPage
@@ -2174,6 +2695,8 @@
             onPlayTrack={playTrack}
             onPlayCollection={playCollection}
             onEnqueue={enqueueTrack}
+            onShareTrack={(track) => openItemShare({ kind: "track", track_id: track.id, name: track.title })}
+            onShareAlbum={(album) => openItemShare({ kind: "album", album: album.album, artist: album.artist, name: album.name })}
           />
         {:else if tracks.length}
           <section class="empty-state">
@@ -2211,7 +2734,15 @@
           autoplay
           preload="metadata"
           src={streamUrl(currentTrack)}
-          onplay={() => { isPlaying = true; syncMediaSession(); publishPresence(); }}
+          onplay={() => {
+            isPlaying = true;
+            // Playback recovered (including after a fresh grant): the retry guard
+            // starts over, so the next legitimate expiry can retry too.
+            remoteRetryCount = 0;
+            remoteRetryWindowStart = 0;
+            syncMediaSession();
+            publishPresence();
+          }}
           onpause={() => { isPlaying = false; syncMediaSession(); publishPresence(); }}
           ontimeupdate={(event) => {
             progress = event.currentTarget.currentTime;
@@ -2220,6 +2751,10 @@
           onloadedmetadata={(event) => {
             const element = event.currentTarget;
             duration = element.duration;
+            if (pendingRemoteSeek && pendingRemoteSeek.id === currentTrack?.id) {
+              element.currentTime = pendingRemoteSeek.position;
+              pendingRemoteSeek = null;
+            }
             if (pendingLoad) {
               element.currentTime = Number(pendingLoad.position) || 0;
               if (!pendingLoad.playing) element.pause();
@@ -2229,7 +2764,7 @@
           }}
           onvolumechange={(event) => volume = event.currentTarget.volume}
           onended={handleTrackEnded}
-          onerror={() => { isPlaying = false; error = "No se pudo reproducir la canción"; }}
+          onerror={handleAudioError}
         ></audio>
       </PlayerBar>
     {/if}
@@ -2243,6 +2778,7 @@
         {shuffleMode}
         {loopMode}
         favorite={favorites.some((item) => item.id === currentTrack.id)}
+        canFavorite={!currentTrack.remote}
         queueLength={playbackQueue.length}
         onClose={() => nowPlayingOpen = false}
         onTogglePlayback={togglePlayback}

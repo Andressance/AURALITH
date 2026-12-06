@@ -19,8 +19,8 @@ from sqlalchemy.orm import Session
 
 from apps.api.deps import db_session
 from apps.api.infrastructure.federation import playlists as wire
+from apps.api.infrastructure.federation.friendship import accepted_friend
 from apps.api.models import (
-    RemoteFriendship,
     RemoteInstance,
     RemotePlaylistShare,
     SharedRemotePlaylist,
@@ -78,19 +78,6 @@ def _user_by_key(db: Session, key: str) -> User:
     return user
 
 
-def _are_remote_friends(
-    db: Session, user_id: int, instance_id: str, remote_key: str
-) -> bool:
-    row = db.scalar(
-        select(RemoteFriendship).where(
-            RemoteFriendship.user_id == user_id,
-            RemoteFriendship.instance_id == instance_id,
-            RemoteFriendship.remote_key == remote_key,
-        )
-    )
-    return bool(row and row.status == "accepted")
-
-
 @router.post(wire.RECEIVE_PATH)
 def receive_playlist(
     payload: SharedPlaylistPayload,
@@ -99,7 +86,7 @@ def receive_playlist(
 ):
     """Store or refresh a read-only reference to a remote playlist."""
     user = _user_by_key(db, payload.to_key)
-    if not _are_remote_friends(db, user.id, remote.instance_id, payload.owner_key):
+    if not accepted_friend(db, user.id, remote.instance_id, payload.owner_key):
         raise HTTPException(
             status_code=403, detail="That account is not a friend of yours"
         )

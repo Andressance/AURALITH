@@ -14,7 +14,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from apps.api.infrastructure.federation.identity import PROTOCOL_VERSION
+from apps.api.infrastructure.federation.identity import (
+    PROTOCOL_VERSION,
+    clean_features,
+)
 
 WELL_KNOWN_PATH = "/.well-known/auralith"
 TIMEOUT_SECONDS = 5
@@ -145,6 +148,9 @@ def validate_identity(payload, base_url: str) -> dict:
         "base_url": base_url,
         "name": name,
         "protocol": protocol,
+        # Only a hint of what the peer offers; every action still checks its own
+        # permissions. Sanitised here because it comes from the network.
+        "features": clean_features(payload.get("features")),
     }
 
 

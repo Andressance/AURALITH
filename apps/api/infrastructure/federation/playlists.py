@@ -6,7 +6,7 @@ reference, which is refreshed by the owner's instance whenever the playlist
 changes.
 """
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from apps.api.infrastructure.federation import identity
@@ -17,6 +17,7 @@ from apps.api.infrastructure.federation.friendship import (
 from apps.api.models import (
     Playlist,
     PlaylistTrack,
+    RemoteAudioGrant,
     RemoteInstance,
     RemotePlaylistShare,
     SharedRemotePlaylist,
@@ -115,4 +116,12 @@ def purge_pair(db: Session, user_id: int, instance_id: str, remote_key: str) -> 
     ).all()
     for row in received:
         db.delete(row)
-    return len(shares) + len(received)
+    grants = db.execute(
+        delete(RemoteAudioGrant).where(
+            RemoteAudioGrant.user_id == user_id,
+            RemoteAudioGrant.instance_id == instance_id,
+            RemoteAudioGrant.listener_key == remote_key,
+            RemoteAudioGrant.playlist_id.is_not(None),
+        )
+    ).rowcount or 0
+    return len(shares) + len(received) + grants

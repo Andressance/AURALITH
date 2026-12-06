@@ -43,7 +43,7 @@
       <label class="icon-upload" title="Subir música">＋<input type="file" multiple accept=".mp3,.flac,audio/mpeg,audio/flac" onchange={onUpload} /></label>
     </div>
     <div class="playlist-create">
-      <input bind:value={playlistName} placeholder="Nueva playlist" />
+      <input bind:value={playlistName} placeholder="Nueva playlist" aria-label="Nueva playlist" />
       <button onclick={onCreatePlaylist} aria-label="Crear playlist">＋</button>
     </div>
     {#each playlists.filter((playlist) => !playlist.shared || playlist.saved) as playlist}

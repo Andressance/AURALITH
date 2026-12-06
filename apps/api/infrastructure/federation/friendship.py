@@ -7,7 +7,10 @@ is signed with the pair's secret and refused by the receiver unless the sender i
 a paired instance.
 """
 
+from sqlalchemy import select
+
 from apps.api.infrastructure.federation import client, identity
+from apps.api.models import RemoteFriendship
 
 LOOKUP_PATH = "/api/federation/friends/lookup"
 REQUEST_PATH = "/api/federation/friends/requests"
@@ -22,7 +25,28 @@ class RemoteDeliveryError(Exception):
     """The other instance could not be reached or refused the request."""
 
 
-def deliver(db, remote, path: str, payload: dict) -> tuple[int, dict]:
+def accepted_friend(
+    db, user_id: int, instance_id: str, remote_key: str
+) -> bool:
+    """Whether one local account and one remote account are still friends."""
+    row = db.scalar(
+        select(RemoteFriendship).where(
+            RemoteFriendship.user_id == user_id,
+            RemoteFriendship.instance_id == instance_id,
+            RemoteFriendship.remote_key == remote_key,
+        )
+    )
+    return bool(row and row.status == "accepted")
+
+
+def deliver(
+    db,
+    remote,
+    path: str,
+    payload: dict,
+    timeout: int = client.TIMEOUT_SECONDS,
+    max_bytes: int = client.MAX_BODY_BYTES,
+) -> tuple[int, dict]:
     """Send a signed request to a paired instance and return its answer."""
     if not remote.secret:
         raise RemoteDeliveryError("That instance has no shared secret")
@@ -33,6 +57,8 @@ def deliver(db, remote, path: str, payload: dict) -> tuple[int, dict]:
             payload,
             remote.secret,
             identity.instance_id(db),
+            timeout=timeout,
+            max_bytes=max_bytes,
         )
     except client.FederationClientError as error:
         raise RemoteDeliveryError(str(error)) from error

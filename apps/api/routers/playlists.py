@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from apps.api import friendships
@@ -18,6 +18,7 @@ from apps.api.core.playlist_import import (
     parse_playlist_csv,
 )
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
+from apps.api.infrastructure.federation import outbox
 from apps.api.infrastructure.federation import playlists as playlist_wire
 from apps.api.infrastructure.federation.friendship import (
     RemoteDeliveryError,
@@ -35,6 +36,7 @@ from apps.api.models import (
     Playlist,
     PlaylistShare,
     PlaylistTrack,
+    RemoteAudioGrant,
     RemoteFriendship,
     RemoteInstance,
     RemotePlaylistShare,
@@ -334,21 +336,11 @@ def delete_playlist(
             )
         )
         if remote is not None and remote.secret:
-            try:
-                deliver(
-                    db,
-                    remote,
-                    playlist_wire.REVOKE_PATH,
-                    {"to_key": share.remote_key, "playlist_id": playlist_id},
-                )
-            except RemoteDeliveryError as error:
-                logger.warning(
-                    "Could not revoke deleted playlist %s on %s: %s",
-                    playlist_id,
-                    share.instance_id,
-                    error,
-                )
+            _revoke_remote_playlist(db, remote, playlist_id, share)
         db.delete(share)
+    db.execute(
+        delete(RemoteAudioGrant).where(RemoteAudioGrant.playlist_id == playlist_id)
+    )
     db.query(PlaylistTrack).filter(PlaylistTrack.playlist_id == playlist_id).delete()
     db.query(PlaylistShare).filter(PlaylistShare.playlist_id == playlist_id).delete()
     db.delete(playlist)
@@ -672,6 +664,12 @@ def revoke_playlist_share(
 class RemotePlaylistSharePayload(BaseModel):
     # ``usuario@instancia`` of an accepted remote friend.
     handle: str = Field(min_length=3, max_length=255)
+    # ``None`` keeps the current choice when an existing share is re-sent.
+    allow_audio: bool | None = None
+
+
+class RemotePlaylistAudioPayload(BaseModel):
+    allow_audio: bool
 
 
 def _remote_friend_choices(db: Session, user: User) -> list[dict]:
@@ -732,6 +730,7 @@ def _remote_share_entries(db: Session, playlist_id: int) -> list[dict]:
                     "instance_url": remote.base_url if remote else None,
                 },
                 "role": row.role,
+                "allow_audio": bool(row.allow_audio),
                 "updated_at": (
                     normalize_utc(row.updated_at).isoformat()
                     if row.updated_at
@@ -740,6 +739,67 @@ def _remote_share_entries(db: Session, playlist_id: int) -> list[dict]:
             }
         )
     return entries
+
+
+def _playlist_resource(playlist_id: int, remote_key: str) -> str:
+    """One recipient's view of a playlist: two friends never share a queue slot."""
+    return f"playlist:{playlist_id}:{remote_key}"
+
+
+def _queue_playlist_delivery(db: Session, remote, playlist_id: int, share) -> None:
+    """Keep a failed snapshot for a later retry instead of losing the change."""
+    try:
+        body = playlist_wire.payload(db, share)
+    except RemoteDeliveryError:
+        return
+    outbox.enqueue(
+        db,
+        remote.instance_id,
+        playlist_wire.RECEIVE_PATH,
+        body,
+        _playlist_resource(playlist_id, share.remote_key),
+    )
+
+
+def _queue_playlist_revocation(db: Session, remote, playlist_id: int, share) -> None:
+    """A revocation that could not be delivered must still reach the peer."""
+    outbox.enqueue(
+        db,
+        remote.instance_id,
+        playlist_wire.REVOKE_PATH,
+        {"to_key": share.remote_key, "playlist_id": playlist_id},
+        _playlist_resource(playlist_id, share.remote_key),
+    )
+
+
+def _revoke_remote_playlist(db: Session, remote, playlist_id: int, share) -> None:
+    """Revoke now, or queue it when the peer cannot take the request yet."""
+    started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        status, _ = deliver(
+            db,
+            remote,
+            playlist_wire.REVOKE_PATH,
+            {"to_key": share.remote_key, "playlist_id": playlist_id},
+        )
+    except RemoteDeliveryError as error:
+        logger.warning(
+            "Could not revoke remote playlist %s on %s: %s",
+            playlist_id,
+            share.instance_id,
+            error,
+        )
+        _queue_playlist_revocation(db, remote, playlist_id, share)
+        return
+    if outbox.is_retryable(status):
+        _queue_playlist_revocation(db, remote, playlist_id, share)
+    else:
+        outbox.settle(
+            db,
+            share.instance_id,
+            _playlist_resource(playlist_id, share.remote_key),
+            started_at,
+        )
 
 
 def _refresh_remote_shares(db: Session, playlist_id: int) -> None:
@@ -759,6 +819,7 @@ def _refresh_remote_shares(db: Session, playlist_id: int) -> None:
         )
         if remote is None or not remote.secret:
             continue
+        started_at = datetime.now(timezone.utc).replace(tzinfo=None)
         try:
             status, _ = playlist_wire.push(db, remote, share)
         except RemoteDeliveryError as error:
@@ -768,9 +829,21 @@ def _refresh_remote_shares(db: Session, playlist_id: int) -> None:
                 share.instance_id,
                 error,
             )
+            _queue_playlist_delivery(db, remote, playlist_id, share)
             continue
+        if outbox.is_retryable(status):
+            _queue_playlist_delivery(db, remote, playlist_id, share)
+            continue
+        # The peer has the current snapshot now; a queued older copy must not
+        # replay over it on the next retry tick.
+        outbox.settle(
+            db,
+            share.instance_id,
+            _playlist_resource(playlist_id, share.remote_key),
+            started_at,
+        )
         if status == 200:
-            share.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            share.updated_at = started_at
     db.commit()
 
 
@@ -830,16 +903,22 @@ def share_playlist_with_remote_friend(
             remote_username=found["username"],
             remote_display_name=found["display_name"],
             role="viewer",
+            # Audio is allowed by default: sharing a playlist is already the
+            # explicit, per-resource permission. The owner can turn it off.
+            allow_audio=True if payload.allow_audio is None else payload.allow_audio,
             updated_at=now,
         )
         db.add(share)
     else:
         share.remote_username = found["username"]
         share.remote_display_name = found["display_name"]
+        if payload.allow_audio is not None:
+            share.allow_audio = payload.allow_audio
         share.updated_at = now
     db.commit()
     db.refresh(share)
 
+    started_at = datetime.now(timezone.utc).replace(tzinfo=None)
     try:
         status, _ = playlist_wire.push(db, remote, share)
     except RemoteDeliveryError as error:
@@ -854,6 +933,14 @@ def share_playlist_with_remote_friend(
             db.delete(share)
             db.commit()
         raise HTTPException(status_code=502, detail="That instance refused the playlist")
+    # A fresh grant replaces any revocation or snapshot still waiting for this
+    # resource, which would otherwise undo the share once the peer is reached.
+    outbox.settle(
+        db,
+        remote.instance_id,
+        _playlist_resource(playlist.id, share.remote_key),
+        started_at,
+    )
     logger.info(
         "Playlist %s shared with %s on %s",
         playlist.id,
@@ -885,20 +972,46 @@ def revoke_remote_playlist_share(
         )
     )
     if remote is not None and remote.secret:
-        try:
-            deliver(
-                db,
-                remote,
-                playlist_wire.REVOKE_PATH,
-                {"to_key": share.remote_key, "playlist_id": playlist.id},
-            )
-        except RemoteDeliveryError as error:
-            logger.warning(
-                "Could not revoke remote playlist %s on %s: %s",
-                playlist.id,
-                share.instance_id,
-                error,
-            )
+        _revoke_remote_playlist(db, remote, playlist.id, share)
+    # A grant is only a permission: dropping it here makes an already-issued
+    # token stop working now, without waiting for its expiry.
+    db.execute(
+        delete(RemoteAudioGrant).where(
+            RemoteAudioGrant.playlist_id == playlist.id,
+            RemoteAudioGrant.instance_id == share.instance_id,
+            RemoteAudioGrant.listener_key == share.remote_key,
+        )
+    )
     db.delete(share)
     db.commit()
     return {"shares": _remote_share_entries(db, playlist.id)}
+
+
+@router.patch("/api/playlists/{playlist_id}/remote-shares/{share_id}")
+def update_remote_playlist_share(
+    playlist_id: int,
+    share_id: int,
+    payload: RemotePlaylistAudioPayload,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Let the owner allow or forbid audio for one remote share."""
+    playlist = owned_playlist(db, user, playlist_id)
+    share = db.get(RemotePlaylistShare, share_id)
+    if share is None or share.playlist_id != playlist.id:
+        raise HTTPException(status_code=404, detail="Remote share not found")
+    share.allow_audio = payload.allow_audio
+    share.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    if not payload.allow_audio:
+        db.execute(
+            delete(RemoteAudioGrant).where(
+                RemoteAudioGrant.playlist_id == playlist.id,
+                RemoteAudioGrant.instance_id == share.instance_id,
+                RemoteAudioGrant.listener_key == share.remote_key,
+            )
+        )
+    db.commit()
+    return {
+        "shares": _remote_share_entries(db, playlist.id),
+        "remote_friends": _remote_friend_choices(db, user),
+    }

@@ -6,6 +6,7 @@
   export let isPlaying;
   export let onPlayTrack;
   export let onEnqueue;
+  export let onShare = () => {};
   export let showAlbum = true;
 </script>
 
@@ -37,6 +38,12 @@
         aria-label={`Añadir ${text(track.title, "canción")} a la cola`}
         title="Añadir a la cola"
       >＋</button>
+      <button
+        class="song-action"
+        onclick={() => onShare(track)}
+        aria-label={`Compartir ${text(track.title, "canción")} con un amigo de otra instancia`}
+        title="Compartir con un amigo de otra instancia"
+      >⤴</button>
     </article>
   {/each}
 </div>

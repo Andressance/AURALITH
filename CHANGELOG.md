@@ -24,6 +24,56 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Remote profiles with per-account privacy: each account chooses whether accepted
+  remote friends can open its profile and whether it includes counts of visible
+  tracks, playlists and what is shared with that friend. The signed profile endpoint
+  requires an accepted friendship, returns no titles, paths or audio, and is asked
+  fresh on every open, so switching to private takes effect immediately. The friends
+  list now has a "Ver perfil" action and the profile page has the two switches.
+- Federation protocol version 10, which announces remote profiles as
+  `remote-profiles`.
+- Sharing one track or one album with an accepted remote friend: the owner picks a
+  track or an album and a friend, and the other instance stores a read-only reference
+  with titles, credits and durations only. Opening it asks the source for a fresh
+  snapshot, so hidden or deleted tracks disappear without a push. Each track plays
+  through the existing short-lived grant and the browser streams it directly from the
+  source; nothing is copied. Revoking the share, deleting a track shared on its own,
+  blocking or removing the friend, or unpairing the instance stops playback and removes
+  the reference, and a deletion of a track revokes only the shares that named it.
+- Federation protocol version 9, which announces single-track and single-album sharing
+  as `remote-items`.
+- Authorized audio from a granted remote library: opening a friend's library can now
+  show play per track, but only when the owner turned audio on for that grant. The
+  permission is separate from browsing and defaults off, so sharing a catalogue keeps
+  its previous meaning. Each track still gets a short-lived grant and the browser
+  streams it from the source over HTTP Range; the listener never stores or proxies the
+  bytes. Every stream re-checks the library grant, its `allow_audio` switch, the
+  accepted friendship and the track's visibility, so turning audio off, revoking the
+  grant, hiding or deleting the track, blocking the friend or unpairing stops a token
+  that is already alive. The owner toggles it with
+  `PATCH /api/remote-library/shares/{share_id}`.
+- Federation protocol version 8, which announces library audio as
+  `remote-library-audio`; the library detail reports whether the source allows it, so
+  the player only offers tracks the source can actually serve.
+- Authorized remote audio playback for shared playlists: a listener's instance asks the
+  source, with a signed request, for a short-lived grant per track (120 s by default)
+  and hands the URL to the browser, which streams directly from the instance that owns
+  the audio over HTTP Range. Nothing is copied: the receiver creates no audio file and
+  no track row, and never proxies the bytes. Every stream request re-checks the share,
+  the per-share `allow_audio` switch, the accepted friendship and the track's membership
+  in the playlist, so blocking or removing the friend, revoking the share, deleting the
+  playlist or track, or unpairing ends playback immediately instead of waiting for the
+  token to expire. Grants are stored only as a SHA-256 digest, are capped per resource
+  and in total, expire on a clamped TTL, and their tokens are redacted from the access
+  log. The web player adds play per remote track, requests one fresh grant when a token
+  expires while paused or seeking, and keeps remote tracks out of favorites, listening
+  history and device handoff.
+- Federation protocol version 6, which announces the signed audio-grant endpoint and
+  the tokenized stream as `remote-audio`.
+- An owner can turn audio off for one remote share at share time or later with
+  `PATCH /api/playlists/{id}/remote-shares/{share_id}`; the default when sharing is on.
+- Remote playlists report whether the source announced audio playback, and the shared
+  view says that audio comes from the other instance.
 - Read-only remote playlists: an owner shares a playlist with an accepted remote friend
   and the other instance stores a reference with the title, owner, instance and ordered
   track metadata. No audio, storage path or numeric account id crosses the wire. The

@@ -41,6 +41,14 @@
   export let onRemoveRemoteFriend = () => {};
   export let onBlockRemoteFriend = () => {};
   export let onUnblockRemoteFriend = () => {};
+  export let onOpenRemoteProfile = () => {};
+  export let onSaveRemoteProfile = () => {};
+  export let remoteProfileBusy = false;
+  export let remoteProfileStatus = "";
+  export let libraryShares = [];
+  export let onShareLibrary = () => {};
+  export let onRevokeLibraryShare = () => {};
+  export let onToggleLibraryAudio = () => {};
   export let friendUsername = "";
   export let onSendFriendRequest = () => {};
   export let onAcceptFriend = () => {};
@@ -54,6 +62,8 @@
   export let onCopyInvitation;
   export let onRevokeInvitation;
   export let onDeleteGuest;
+
+  $: remoteProfilePrivate = (profile?.remote_profile_visibility || "friends") === "private";
 </script>
 
 <section class="profile-page">
@@ -99,6 +109,40 @@
       <button type="submit" class="profile-save">Guardar cambios</button>
     </div>
   </form>
+  <section class="profile-account-actions">
+    <div>
+      <span>Perfil remoto</span>
+      <p>Qué pueden ver tus amigos de otras instancias. Tu biblioteca y tus playlists no se abren por esto.</p>
+    </div>
+    <div class="remote-profile-controls">
+      <div class="remote-profile-visibility">
+        <button
+          type="button"
+          class:active={!remoteProfilePrivate}
+          onclick={() => onSaveRemoteProfile("friends", Boolean(profile?.remote_profile_stats))}
+          disabled={remoteProfileBusy}
+        >Visible para amigos</button>
+        <button
+          type="button"
+          class:active={remoteProfilePrivate}
+          onclick={() => onSaveRemoteProfile("private", false)}
+          disabled={remoteProfileBusy}
+        >Privado</button>
+      </div>
+      <label class="remote-profile-stats-toggle">
+        <input
+          type="checkbox"
+          checked={Boolean(profile?.remote_profile_stats)}
+          disabled={remoteProfilePrivate || remoteProfileBusy}
+          onchange={(event) => onSaveRemoteProfile("friends", event.currentTarget.checked)}
+        />
+        <span>Mostrar estadísticas (pistas, playlists y lo que comparto con esa persona)</span>
+      </label>
+      {#if remoteProfileStatus}
+        <p class="history-status" role="status">{remoteProfileStatus}</p>
+      {/if}
+    </div>
+  </section>
   <section class="profile-account-actions">
     <div>
       <span>Cuenta y datos</span>
@@ -180,7 +224,7 @@
     <section class="profile-account-actions">
       <div>
         <span>Federación</span>
-        <p>Una instancia privada no publica nada y solo existe para ti. Una federada se anuncia y acepta peticiones firmadas de las instancias que emparejes; nunca da acceso a tu biblioteca.</p>
+        <p>Una instancia privada no publica nada y solo existe para ti. Una federada se anuncia y acepta peticiones firmadas de las instancias que emparejes; emparejar no da acceso a tu biblioteca, eso se concede aparte desde Amigos.</p>
       </div>
       <div class="storage-choices">
         <button
@@ -203,6 +247,13 @@
         </button>
         {#if federationSettings.mode === "federated"}
           <p class="history-status">Identidad: {federationSettings.instance_id}</p>
+          {#if federationSettings.outbox?.pending}
+            <p class="history-status">
+              {federationSettings.outbox.pending}
+              {federationSettings.outbox.pending === 1 ? "entrega pendiente" : "entregas pendientes"}:
+              la cola se vacía cuando la otra instancia vuelve a responder.
+            </p>
+          {/if}
           {#each federationSettings.instances as instance (instance.instance_id)}
             <div class="federation-instance">
               <div>
@@ -260,7 +311,7 @@
     <section class="profile-account-actions">
       <div>
         <span>Amigos</span>
-        <p>Añade a otras personas de esta instancia o de otra instancia emparejada con usuario@instancia. Ser amigo solo sirve para compartir playlists contigo: nunca da acceso a tu biblioteca ni a tus canciones.</p>
+        <p>Añade a otras personas de esta instancia o de otra instancia emparejada con usuario@instancia. Ser amigo no da acceso a nada por sí solo: compartes playlists y tu biblioteca una a una, y puedes retirar cada permiso cuando quieras.</p>
       </div>
       <div class="friends-panel">
         <form
@@ -354,12 +405,27 @@
         {#if friends.remote?.friends.length}
           <p class="friends-label">Amigos en otras instancias</p>
           {#each friends.remote.friends as friend (friend.request_id)}
+            {@const libraryShare = libraryShares.find((share) => share.user.key === friend.user.key && share.user.instance_id === friend.user.instance_id)}
             <div class="federation-instance">
               <div>
                 <strong>{friend.user.display_name}</strong>
                 <span>@{friend.user.username} · {friend.user.instance_name}</span>
               </div>
               <div class="friends-actions">
+                {#if friend.user.instance_url}
+                  <button type="button" onclick={() => onOpenRemoteProfile(friend)} disabled={friendsBusy}>Ver perfil</button>
+                  {#if libraryShare}
+                    <button
+                      type="button"
+                      aria-pressed={libraryShare.allow_audio}
+                      onclick={() => onToggleLibraryAudio(friend)}
+                      disabled={friendsBusy}
+                    >{libraryShare.allow_audio ? "Audio activado" : "Permitir audio"}</button>
+                    <button type="button" onclick={() => onRevokeLibraryShare(friend)} disabled={friendsBusy}>No compartir biblioteca</button>
+                  {:else}
+                    <button type="button" onclick={() => onShareLibrary(friend)} disabled={friendsBusy}>Compartir biblioteca</button>
+                  {/if}
+                {/if}
                 <button type="button" onclick={() => onBlockRemoteFriend(friend)} disabled={friendsBusy}>Bloquear</button>
                 <button type="button" onclick={() => onRemoveRemoteFriend(friend)} disabled={friendsBusy}>Quitar</button>
               </div>
