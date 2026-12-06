@@ -588,6 +588,149 @@ def test_remote_playlist_is_shared_read_only_and_revoked(cluster):
     assert bravo.get("/api/remote-playlists").json() == []
 
 
+def test_public_playlist_is_discoverable_addable_and_restricted_when_private(cluster):
+    alpha, bravo = cluster.instances
+    _pair(alpha, bravo)
+
+    private = alpha.post("/api/playlists", json={"name": "Private set"})
+    public = alpha.post(
+        "/api/playlists",
+        json={"name": "Open set", "visibility": "public"},
+    )
+    assert private.status_code == public.status_code == 200
+    assert private.json()["visibility"] == "private"
+    assert public.json()["visibility"] == "public"
+    private_add = bravo.post(
+        "/api/remote-playlists/public",
+        json={
+            "instance_id": alpha.instance_id,
+            "playlist_id": private.json()["id"],
+        },
+    )
+    assert private_add.status_code == 404
+    track_id, audio = _insert_audio(alpha, public.json()["id"], title="Open track")
+
+    catalog = bravo.get(
+        "/api/remote-playlists/public",
+        params={"instance_id": alpha.instance_id},
+    )
+    assert catalog.status_code == 200, catalog.text
+    assert [entry["name"] for entry in catalog.json()["playlists"]] == ["Open set"]
+    assert catalog.json()["playlists"][0]["subscribed"] is False
+
+    added = bravo.post(
+        "/api/remote-playlists/public",
+        json={
+            "instance_id": alpha.instance_id,
+            "playlist_id": public.json()["id"],
+        },
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["visibility"] == "public"
+    assert added.json()["track_count"] == 1
+    assert [track["title"] for track in bravo.get(
+        f"/api/remote-playlists/{added.json()['id']}"
+    ).json()["tracks"]] == ["Open track"]
+
+    repeated = bravo.post(
+        "/api/remote-playlists/public",
+        json={
+            "instance_id": alpha.instance_id,
+            "playlist_id": public.json()["id"],
+        },
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["id"] == added.json()["id"]
+    assert bravo.get(
+        "/api/remote-playlists/public",
+        params={"instance_id": alpha.instance_id},
+    ).json()["playlists"][0]["subscribed"] is True
+
+    stream_url = _stream_url(bravo, added.json()["id"], track_id)
+    streamed = httpx.get(stream_url, timeout=10)
+    assert streamed.status_code == 200
+    assert streamed.content == audio
+
+    made_private = alpha.client.patch(
+        f"/api/playlists/{public.json()['id']}/visibility",
+        json={"visibility": "private"},
+    )
+    assert made_private.status_code == 200
+    assert made_private.json()["visibility"] == "private"
+    assert bravo.get(
+        "/api/remote-playlists/public",
+        params={"instance_id": alpha.instance_id},
+    ).json()["playlists"] == []
+    refused = bravo.post(
+        f"/api/remote-playlists/{added.json()['id']}/tracks/{track_id}/stream-url"
+    )
+    assert refused.status_code == 404
+    refresh = bravo.post(f"/api/remote-playlists/{added.json()['id']}/refresh")
+    assert refresh.status_code == 404
+    assert bravo.get("/api/remote-playlists").json() == []
+
+
+def test_federated_search_finds_public_tracks_and_streams_without_subscribing(cluster):
+    alpha, bravo = cluster.instances
+    _pair(alpha, bravo)
+
+    public = alpha.post(
+        "/api/playlists",
+        json={"name": "Searchable set", "visibility": "public"},
+    ).json()
+    private = alpha.post(
+        "/api/playlists",
+        json={"name": "Private set"},
+    ).json()
+    track_id, audio = _insert_audio(
+        alpha,
+        public["id"],
+        title="Federated search song",
+        artist="Search Artist",
+    )
+    _insert_track(alpha, private["id"], title="Private search song", artist="Search Artist")
+
+    response = bravo.get(
+        "/api/remote-search",
+        params={"query": "Federated search"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert len(result["matches"]) == 1
+    assert result["matches"][0]["track"]["title"] == "Federated search song"
+    assert result["matches"][0]["instance_id"] == alpha.instance_id
+    assert result["matches"][0]["can_stream"] is True
+    assert result["instances"][0]["status"] == "ok"
+    assert isinstance(result["instances"][0]["latency_ms"], int)
+
+    private_search = bravo.get(
+        "/api/remote-search",
+        params={"query": "Private search"},
+    )
+    assert private_search.status_code == 200
+    assert private_search.json()["matches"] == []
+
+    grant = bravo.post(
+        f"/api/remote-playlists/public/{alpha.instance_id}/{public['id']}"
+        f"/tracks/{track_id}/stream-url"
+    )
+    assert grant.status_code == 200, grant.text
+    assert bravo.get("/api/remote-playlists").json() == []
+    streamed = httpx.get(grant.json()["stream_url"], timeout=10)
+    assert streamed.status_code == 200
+    assert streamed.content == audio
+
+    alpha.client.patch(
+        f"/api/playlists/{public['id']}/visibility",
+        json={"visibility": "private"},
+    )
+    refused = bravo.post(
+        f"/api/remote-playlists/public/{alpha.instance_id}/{public['id']}"
+        f"/tracks/{track_id}/stream-url"
+    )
+    assert refused.status_code == 404
+
+
 def _queue_stale_snapshot(instance, playlist_id, remote_key):
     """Leave an old snapshot waiting, far from its retry time, as a crash would."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -910,6 +1053,157 @@ def test_revoking_a_share_revokes_an_issued_grant(cluster):
     assert httpx.get(url, timeout=10).status_code == 404
 
 
+def test_offline_download_requires_permission_and_is_purged_when_revoked(cluster):
+    alpha, bravo = cluster.instances
+    _befriend(alpha, bravo)
+    playlist = alpha.post("/api/playlists", json={"name": "Offline mix"}).json()
+    track_id, audio = _insert_audio(
+        alpha,
+        playlist["id"],
+        payload=b"\xff\xfb\x90\x64" + b"\x00" * 4096,
+        title="Offline track",
+    )
+    shared = alpha.post(
+        f"/api/playlists/{playlist['id']}/remote-shares",
+        json={"handle": f"owner@{bravo.base_url}"},
+    )
+    assert shared.status_code == 200, shared.text
+    entry = bravo.get("/api/remote-playlists").json()[0]
+
+    denied = bravo.post(
+        f"/api/remote-playlists/{entry['id']}/tracks/{track_id}/download"
+    )
+    assert denied.status_code == 403
+    assert bravo.get("/api/offline-downloads").json()["downloads"] == []
+
+    enabled = alpha.client.patch(
+        f"/api/playlists/{playlist['id']}/remote-shares/"
+        f"{shared.json()['shares'][0]['share_id']}",
+        json={"allow_downloads": True},
+    )
+    assert enabled.status_code == 200, enabled.text
+    entry = bravo.get("/api/remote-playlists").json()[0]
+    assert entry["can_download"] is True
+
+    downloaded = bravo.post(
+        f"/api/remote-playlists/{entry['id']}/tracks/{track_id}/download"
+    )
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.json()["offline"] is True
+    assert downloaded.json()["title"] == "Offline track"
+    local_url = bravo.base_url + downloaded.json()["stream_url"]
+    stored_audio = httpx.get(local_url, timeout=10)
+    assert stored_audio.status_code == 200
+    assert stored_audio.content == audio
+
+    revoked = alpha.client.patch(
+        f"/api/playlists/{playlist['id']}/remote-shares/"
+        f"{shared.json()['shares'][0]['share_id']}",
+        json={"allow_downloads": False},
+    )
+    assert revoked.status_code == 200, revoked.text
+    assert bravo.get("/api/offline-downloads").json()["downloads"] == []
+    assert httpx.get(local_url, timeout=10).status_code == 404
+
+
+def test_federated_jam_invite_syncs_controls_and_scopes_tracks_to_shared_playlist(cluster):
+    alpha, bravo = cluster.instances
+    _befriend(alpha, bravo)
+    playlist, track_id, _, share = _share_audio_playlist(alpha, bravo, "Jam playlist")
+    outsider_track = _insert_track(alpha, title="Not shared to the jam")
+    code = alpha.post("/api/jams").json()["code"]
+
+    refused_invite = alpha.post(
+        f"/api/jams/{code}/federate",
+        json={
+            "instance_id": bravo.instance_id,
+            "remote_key": secrets.token_hex(16),
+            "playlist_id": playlist["id"],
+        },
+    )
+    assert refused_invite.status_code == 403
+
+    invited = alpha.post(
+        f"/api/jams/{code}/federate",
+        json={
+            "instance_id": bravo.instance_id,
+            "remote_key": _federation_key(bravo),
+            "playlist_id": playlist["id"],
+        },
+    )
+    assert invited.status_code == 200, invited.text
+    invite = bravo.get("/api/remote-jams").json()[0]
+    assert invite["code"] == code
+    assert invite["playlist_name"] == "Jam playlist"
+    assert bravo.get(f"/api/remote-jams/{invite['id']}/state").status_code == 403
+
+    joined = bravo.post(f"/api/remote-jams/{invite['id']}/join")
+    assert joined.status_code == 200, joined.text
+    assert joined.json()["state"]["participants"][0]["is_host"] is True
+    assert joined.json()["state"]["current_track"] is None
+
+    played = bravo.post(
+        f"/api/remote-jams/{invite['id']}/control",
+        json={"action": "play", "track_id": track_id},
+    )
+    assert played.status_code == 200, played.text
+    host_state = alpha.get(f"/api/jams/{code}").json()
+    assert host_state["current_track"]["id"] == track_id
+    assert any(person["username"] == "owner" for person in host_state["participants"])
+    remote_state = bravo.get(f"/api/remote-jams/{invite['id']}/state").json()["state"]
+    assert remote_state["current_track"]["id"] == track_id
+    assert not {"file_name", "stream_url", "stored_path"} & set(
+        remote_state["current_track"]
+    )
+
+    queued = bravo.post(
+        f"/api/remote-jams/{invite['id']}/control",
+        json={"action": "queue", "track_id": track_id, "front": True},
+    )
+    assert queued.status_code == 200, queued.text
+    queue_item = alpha.get(f"/api/jams/{code}").json()["queue"][0]
+    assert queue_item["track"]["id"] == track_id
+
+    playlist_ref = invite["playlist_id"]
+    stream_grant = bravo.post(
+        f"/api/remote-playlists/{playlist_ref}/tracks/{track_id}/stream-url"
+    )
+    assert stream_grant.status_code == 200, stream_grant.text
+    streamed = httpx.get(stream_grant.json()["stream_url"], timeout=10)
+    assert streamed.status_code == 200
+    assert streamed.content.startswith(b"ID3")
+
+    refused = bravo.post(
+        f"/api/remote-jams/{invite['id']}/control",
+        json={"action": "play", "track_id": outsider_track},
+    )
+    assert refused.status_code == 404
+    removed = bravo.post(
+        f"/api/remote-jams/{invite['id']}/control",
+        json={"action": "remove", "item_id": queue_item["id"]},
+    )
+    assert removed.status_code == 200, removed.text
+    assert alpha.get(f"/api/jams/{code}").json()["queue"] == []
+
+    disabled = alpha.client.patch(
+        f"/api/playlists/{playlist['id']}/remote-shares/{share['share_id']}",
+        json={"allow_audio": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    with sqlite3.connect(alpha.data_dir / "instance.db") as db:
+        assert db.execute("SELECT COUNT(*) FROM jam_remote_participants").fetchone()[0] == 0
+    revoked = bravo.get(f"/api/remote-jams/{invite['id']}/state")
+    assert revoked.status_code == 403
+    assert bravo.get("/api/remote-jams").json() == []
+    removed_share = alpha.delete(
+        f"/api/playlists/{playlist['id']}/remote-shares/{share['share_id']}"
+    )
+    assert removed_share.status_code == 200, removed_share.text
+    assert bravo.get("/api/remote-playlists").json() == []
+    with sqlite3.connect(bravo.data_dir / "instance.db") as db:
+        assert db.execute("SELECT COUNT(*) FROM remote_jams").fetchone()[0] == 0
+
+
 def test_turning_audio_off_refuses_and_revokes(cluster):
     alpha, bravo = cluster.instances
     _befriend(alpha, bravo)
@@ -1059,7 +1353,7 @@ def test_the_owner_grants_a_read_only_library_without_copying_it(cluster):
     hidden = _insert_track(alpha, title="Unlisted", artist="Ana")
     _hide_track(alpha, hidden)
 
-    share = _share_library(alpha, bravo)
+    _share_library(alpha, bravo)
     listed = alpha.get("/api/remote-library/shares").json()
     assert [row["user"]["username"] for row in listed["shares"]] == ["owner"]
     assert [row["username"] for row in listed["remote_friends"]] == ["owner"]

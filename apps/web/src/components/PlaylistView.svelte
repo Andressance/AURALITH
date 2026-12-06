@@ -4,35 +4,78 @@
   export let selectedPlaylist;
   export let currentTrack;
   export let isPlaying;
+  export let favorites = [];
+  export let onFavorite = async () => false;
   export let onOpenArtist;
   export let onUploadCover;
   export let onShare;
+  export let onSetVisibility = async () => {};
+  export let onSetDownloads = async () => {};
   export let onToggleLibrary;
   export let onPlayTrack;
+  export let onPlayCollection;
   export let onEnqueue;
   export let onRemove;
   export let onDragStart;
   export let onDragEnd;
+
+  let feedbackKey = "";
+  let feedbackTimer;
+
+  async function runAction(key, action) {
+    const succeeded = await action();
+    if (succeeded === false) return;
+    feedbackKey = key;
+    clearTimeout(feedbackTimer);
+    feedbackTimer = setTimeout(() => feedbackKey = "", 800);
+  }
 </script>
 
 <section class="playlist-hero">
   <div class="hero-cover">
     {#if selectedPlaylist.cover_url}
       <img src={assetUrl(selectedPlaylist.cover_url)} alt="" fetchpriority="low" loading="lazy" decoding="async" onerror={hideBrokenImage} />
+    {:else if selectedPlaylist.automatic}
+      ♥
     {:else}
       ♫
     {/if}
     {#if selectedPlaylist.role === "owner"}
-      <label title="Cambiar foto">✎<input type="file" accept="image/jpeg,image/png,image/webp" onchange={onUploadCover} /></label>
+      {#if !selectedPlaylist.automatic}
+        <label title="Cambiar foto">✎<input type="file" accept="image/jpeg,image/png,image/webp" onchange={onUploadCover} /></label>
+      {/if}
     {/if}
   </div>
   <div>
-    <span>{selectedPlaylist.role === "owner" ? "Playlist" : selectedPlaylist.role === "editor" ? "Colaboras en esta playlist" : "Compartida contigo"}</span>
+    <span>
+      {#if selectedPlaylist.automatic}
+        Playlist automática · se actualiza al marcar canciones
+      {:else if selectedPlaylist.role === "owner"}
+        Playlist · {selectedPlaylist.visibility === "public" ? "Pública" : "Privada"}
+      {:else if selectedPlaylist.role === "editor"}
+        Colaboras en esta playlist
+      {:else}
+        Compartida contigo
+      {/if}
+    </span>
     <h2>{selectedPlaylist.name}</h2>
-    <p>{selectedPlaylist.shared ? `De ${selectedPlaylist.owner}` : "Auralith"} · {selectedPlaylist.tracks.length} canciones</p>
+    <p>{selectedPlaylist.automatic ? "Tus favoritas" : selectedPlaylist.shared ? `De ${selectedPlaylist.owner}` : "Auralith"} · {selectedPlaylist.tracks.length} canciones</p>
     <div class="hero-actions">
-      {#if selectedPlaylist.role === "owner"}
+      {#if selectedPlaylist.automatic}
+        <button class="share-playlist" onclick={() => onPlayCollection(selectedPlaylist.tracks)} disabled={!selectedPlaylist.tracks.length}>Reproducir</button>
+      {:else if selectedPlaylist.role === "owner"}
         <button class="share-playlist" onclick={onShare}>Compartir</button>
+        <button class="share-playlist" onclick={() => onSetVisibility(selectedPlaylist)}>
+          {selectedPlaylist.visibility === "public" ? "Hacer privada" : "Hacer pública"}
+        </button>
+        {#if selectedPlaylist.visibility === "public"}
+          <button
+            class="share-playlist"
+            class:active={selectedPlaylist.allow_downloads}
+            aria-pressed={Boolean(selectedPlaylist.allow_downloads)}
+            onclick={() => onSetDownloads(selectedPlaylist)}
+          >{selectedPlaylist.allow_downloads ? "Desactivar descargas" : "Permitir descargas"}</button>
+        {/if}
       {:else}
         <button class="share-playlist" onclick={() => onToggleLibrary(selectedPlaylist)}>
           {selectedPlaylist.saved ? "Quitar de mi biblioteca" : "Añadir a mi biblioteca"}
@@ -55,8 +98,17 @@
         <strong>{text(track.title, "Canción sin título")}</strong>
         <button class="track-artist" onclick={() => onOpenArtist(track.artist)} title={`Ver ${text(track.artist, "Artista desconocido")}`}>{text(track.artist, "Artista desconocido")}</button>
       </div>
-      <button class="row-action" onclick={() => onEnqueue(track, true)} title="Reproducir después" aria-label="Reproducir después">⏭</button>
-      <button class="row-action" onclick={() => onEnqueue(track)} title="Añadir a la cola" aria-label="Añadir a la cola">＋</button>
+      <button class="row-action" class:action-success={feedbackKey === `next:${track.id}`} onclick={() => runAction(`next:${track.id}`, () => onEnqueue(track, true))} title={feedbackKey === `next:${track.id}` ? "Se reproducirá después" : "Reproducir después"} aria-label={feedbackKey === `next:${track.id}` ? "Se reproducirá después" : "Reproducir después"}>{feedbackKey === `next:${track.id}` ? "✓" : "⏭"}</button>
+      <button class="row-action" class:action-success={feedbackKey === `queue:${track.id}`} onclick={() => runAction(`queue:${track.id}`, () => onEnqueue(track))} title={feedbackKey === `queue:${track.id}` ? "Añadida a la cola" : "Añadir a la cola"} aria-label={feedbackKey === `queue:${track.id}` ? "Añadida a la cola" : "Añadir a la cola"}>{feedbackKey === `queue:${track.id}` ? "✓" : "＋"}</button>
+      <button
+        class="row-action favorite-action"
+        class:active={favorites.some((item) => item.id === track.id)}
+        class:action-success={feedbackKey === `favorite:${track.id}`}
+        onclick={() => runAction(`favorite:${track.id}`, () => onFavorite(track))}
+        aria-pressed={favorites.some((item) => item.id === track.id)}
+        aria-label={favorites.some((item) => item.id === track.id) ? "Quitar de canciones que me gustan" : "Añadir a canciones que me gustan"}
+        title="Me gusta"
+      >{feedbackKey === `favorite:${track.id}` ? "✓" : "♥"}</button>
       {#if selectedPlaylist.role !== "viewer"}
         <button class="row-action" onclick={() => onRemove(track)} title="Quitar">×</button>
       {/if}

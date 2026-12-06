@@ -4,7 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -18,6 +18,7 @@ from apps.api.core.playlist_import import (
     parse_playlist_csv,
 )
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
+from apps.api.infrastructure.federation import jams as jam_wire
 from apps.api.infrastructure.federation import outbox
 from apps.api.infrastructure.federation import playlists as playlist_wire
 from apps.api.infrastructure.federation.friendship import (
@@ -64,6 +65,8 @@ def playlist_summary(playlist: Playlist, user: User, owner: str, role: str, save
         "role": role,
         "shared": role != "owner",
         "saved": saved,
+        "visibility": playlist.visibility or "private",
+        "allow_downloads": bool(playlist.allow_downloads),
     }
 
 
@@ -186,6 +189,9 @@ def create_playlist(payload: dict, db: Annotated[Session, Depends(db_session)], 
     name = re.sub(r"[\x00-\x1f\x7f]", "", str(payload.get("name", ""))).strip()[:200]
     if not name:
         raise HTTPException(status_code=400, detail="Name is required")
+    visibility = str(payload.get("visibility", "private")).strip().lower()
+    if visibility not in {"private", "public"}:
+        raise HTTPException(status_code=422, detail="Visibility must be 'private' or 'public'")
     tracks = []
     track_ids = payload.get("track_ids")
     if isinstance(track_ids, list):
@@ -201,7 +207,7 @@ def create_playlist(payload: dict, db: Annotated[Session, Depends(db_session)], 
                 is_track_hidden(db, user, track.id) for track in tracks
             ):
                 raise HTTPException(status_code=404, detail="One or more tracks are unavailable")
-    playlist = Playlist(user_id=user.id, name=name)
+    playlist = Playlist(user_id=user.id, name=name, visibility=visibility)
     db.add(playlist)
     db.flush()
     for position, track in enumerate(tracks):
@@ -216,7 +222,40 @@ def create_playlist(payload: dict, db: Annotated[Session, Depends(db_session)], 
         "id": playlist.id,
         "name": playlist.name,
         "cover_url": None,
+        "visibility": playlist.visibility,
+        "allow_downloads": bool(playlist.allow_downloads),
     }
+
+
+class PlaylistVisibilityPayload(BaseModel):
+    visibility: Literal["private", "public"] | None = None
+    allow_downloads: bool | None = None
+
+
+@router.patch("/api/playlists/{playlist_id}/visibility")
+def update_playlist_visibility(
+    playlist_id: int,
+    payload: PlaylistVisibilityPayload,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    if payload.visibility is None and payload.allow_downloads is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Set visibility or allow_downloads",
+        )
+    playlist = owned_playlist(db, user, playlist_id)
+    if payload.visibility is not None:
+        playlist.visibility = payload.visibility
+    if payload.allow_downloads is not None:
+        playlist.allow_downloads = payload.allow_downloads
+    db.commit()
+    _refresh_remote_shares(db, playlist.id)
+    return {
+        "visibility": playlist.visibility,
+        "allow_downloads": bool(playlist.allow_downloads),
+    }
+
 
 @router.get("/api/playlists/{playlist_id}")
 def get_playlist(
@@ -251,6 +290,8 @@ def get_playlist(
             "role": role,
             "shared": role != "owner",
             "saved": saved,
+            "visibility": playlist.visibility or "private",
+            "allow_downloads": bool(playlist.allow_downloads),
             "tracks": [],
         }
     hidden_ids = select(HiddenTrack.track_id).where(HiddenTrack.user_id == user.id)
@@ -269,6 +310,8 @@ def get_playlist(
         "role": role,
         "shared": role != "owner",
         "saved": saved,
+        "visibility": playlist.visibility or "private",
+        "allow_downloads": bool(playlist.allow_downloads),
         "tracks": [track_to_dict(tracks_by_id[track_id], user) for track_id in track_ids if track_id in tracks_by_id],
     }
 
@@ -325,6 +368,9 @@ def delete_playlist(
     user: Annotated[User, Depends(current_user)],
 ):
     playlist = owned_playlist(db, user, playlist_id)
+    jam_wire.purge_playlist_participants(
+        db, host_user_id=user.id, playlist_id=playlist_id
+    )
     for share in db.scalars(
         select(RemotePlaylistShare).where(
             RemotePlaylistShare.playlist_id == playlist_id
@@ -666,10 +712,12 @@ class RemotePlaylistSharePayload(BaseModel):
     handle: str = Field(min_length=3, max_length=255)
     # ``None`` keeps the current choice when an existing share is re-sent.
     allow_audio: bool | None = None
+    allow_downloads: bool | None = None
 
 
 class RemotePlaylistAudioPayload(BaseModel):
-    allow_audio: bool
+    allow_audio: bool | None = None
+    allow_downloads: bool | None = None
 
 
 def _remote_friend_choices(db: Session, user: User) -> list[dict]:
@@ -731,6 +779,7 @@ def _remote_share_entries(db: Session, playlist_id: int) -> list[dict]:
                 },
                 "role": row.role,
                 "allow_audio": bool(row.allow_audio),
+                "allow_downloads": bool(row.allow_downloads),
                 "updated_at": (
                     normalize_utc(row.updated_at).isoformat()
                     if row.updated_at
@@ -906,6 +955,7 @@ def share_playlist_with_remote_friend(
             # Audio is allowed by default: sharing a playlist is already the
             # explicit, per-resource permission. The owner can turn it off.
             allow_audio=True if payload.allow_audio is None else payload.allow_audio,
+            allow_downloads=bool(payload.allow_downloads),
             updated_at=now,
         )
         db.add(share)
@@ -914,7 +964,17 @@ def share_playlist_with_remote_friend(
         share.remote_display_name = found["display_name"]
         if payload.allow_audio is not None:
             share.allow_audio = payload.allow_audio
+        if payload.allow_downloads is not None:
+            share.allow_downloads = payload.allow_downloads
         share.updated_at = now
+    if not share.allow_audio:
+        jam_wire.purge_playlist_participants(
+            db,
+            host_user_id=user.id,
+            playlist_id=playlist.id,
+            instance_id=share.instance_id,
+            remote_key=share.remote_key,
+        )
     db.commit()
     db.refresh(share)
 
@@ -973,6 +1033,13 @@ def revoke_remote_playlist_share(
     )
     if remote is not None and remote.secret:
         _revoke_remote_playlist(db, remote, playlist.id, share)
+    jam_wire.purge_playlist_participants(
+        db,
+        host_user_id=user.id,
+        playlist_id=playlist.id,
+        instance_id=share.instance_id,
+        remote_key=share.remote_key,
+    )
     # A grant is only a permission: dropping it here makes an already-issued
     # token stop working now, without waiting for its expiry.
     db.execute(
@@ -995,14 +1062,29 @@ def update_remote_playlist_share(
     db: Annotated[Session, Depends(db_session)],
     user: Annotated[User, Depends(current_user)],
 ):
-    """Let the owner allow or forbid audio for one remote share."""
+    """Set audio and offline-copy permissions for one remote share."""
+    if payload.allow_audio is None and payload.allow_downloads is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Set allow_audio or allow_downloads",
+        )
     playlist = owned_playlist(db, user, playlist_id)
     share = db.get(RemotePlaylistShare, share_id)
     if share is None or share.playlist_id != playlist.id:
         raise HTTPException(status_code=404, detail="Remote share not found")
-    share.allow_audio = payload.allow_audio
+    if payload.allow_audio is not None:
+        share.allow_audio = payload.allow_audio
+    if payload.allow_downloads is not None:
+        share.allow_downloads = payload.allow_downloads
     share.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
-    if not payload.allow_audio:
+    if payload.allow_audio is False:
+        jam_wire.purge_playlist_participants(
+            db,
+            host_user_id=user.id,
+            playlist_id=playlist.id,
+            instance_id=share.instance_id,
+            remote_key=share.remote_key,
+        )
         db.execute(
             delete(RemoteAudioGrant).where(
                 RemoteAudioGrant.playlist_id == playlist.id,
@@ -1010,7 +1092,17 @@ def update_remote_playlist_share(
                 RemoteAudioGrant.listener_key == share.remote_key,
             )
         )
+    if payload.allow_downloads is False:
+        db.execute(
+            delete(RemoteAudioGrant).where(
+                RemoteAudioGrant.playlist_id == playlist.id,
+                RemoteAudioGrant.instance_id == share.instance_id,
+                RemoteAudioGrant.listener_key == share.remote_key,
+                RemoteAudioGrant.download.is_(True),
+            )
+        )
     db.commit()
+    _refresh_remote_shares(db, playlist.id)
     return {
         "shares": _remote_share_entries(db, playlist.id),
         "remote_friends": _remote_friend_choices(db, user),

@@ -16,24 +16,35 @@ import time
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from apps.api.core.security import SlidingWindowRateLimiter, get_client_ip
 from apps.api.deps import current_user, db_session, require_owner
-from apps.api.infrastructure.federation import client, discovery, identity, signing
+from apps.api.infrastructure.federation import (
+    client,
+    discovery,
+    identity,
+    jams as jam_wire,
+    outbox as federation_outbox,
+    signing,
+)
+from apps.api.infrastructure.offline_copies import purge_instance
 from apps.api.instance_settings import set_setting
 from apps.api.models import (
+    BlockedRemoteInstance,
     FederationNonce,
     FederationOutbox,
     PairingRequest,
     RemoteAudioGrant,
     RemoteFriendship,
     RemoteInstance,
+    RemoteItemShare,
     RemoteLibraryShare,
     RemotePlaylistShare,
+    SharedRemoteItem,
     SharedRemoteLibrary,
     SharedRemotePlaylist,
     User,
@@ -70,6 +81,8 @@ MAX_PENDING_PER_ADDRESS_ENV = "AURALITH_FEDERATION_MAX_PENDING_PER_ADDRESS"
 PAIR_PATH = "/api/federation/pair"
 UNPAIR_PATH = "/api/federation/unpair"
 VERIFY_PATH = "/api/federation/verify"
+OUTBOX_STATUS_LIMIT = 10
+OUTBOX_STATUS_MAX_LIMIT = 50
 
 
 class InstancePayload(BaseModel):
@@ -127,13 +140,66 @@ def _serialize(remote: RemoteInstance) -> dict:
     }
 
 
-def _status(db: Session) -> dict:
-    remotes = db.scalars(select(RemoteInstance).order_by(RemoteInstance.id)).all()
-    mode = identity.federation_mode(db)
+def _serialize_blocked(blocked: BlockedRemoteInstance) -> dict:
+    return {
+        "instance_id": blocked.instance_id,
+        "base_url": blocked.base_url,
+        "name": blocked.name,
+        "blocked_at": normalize_utc(blocked.created_at).isoformat(),
+    }
+
+
+def _is_blocked(db: Session, instance_id: str) -> bool:
+    return db.scalar(
+        select(BlockedRemoteInstance.id).where(
+            BlockedRemoteInstance.instance_id == instance_id
+        )
+    ) is not None
+
+
+def _outbox_page(db: Session, offset: int = 0, limit: int = OUTBOX_STATUS_LIMIT) -> dict:
+    limit = min(OUTBOX_STATUS_MAX_LIMIT, max(1, limit))
     pending_deliveries = (
         db.scalar(select(func.count()).select_from(FederationOutbox)) or 0
     )
     next_delivery = db.scalar(select(func.min(FederationOutbox.next_attempt_at)))
+    pending_rows = db.scalars(
+        select(FederationOutbox)
+        .order_by(FederationOutbox.next_attempt_at, FederationOutbox.id)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    remote_names = {
+        remote.instance_id: remote.name
+        for remote in db.scalars(select(RemoteInstance)).all()
+    }
+    return {
+        "pending": int(pending_deliveries),
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(pending_rows) < pending_deliveries,
+        "next_attempt_at": (
+            normalize_utc(next_delivery).isoformat() if next_delivery else None
+        ),
+        "deliveries": [
+            {
+                "id": row.id,
+                "instance_id": row.instance_id,
+                "instance_name": remote_names.get(row.instance_id),
+                "path": row.path,
+                "attempts": row.attempts,
+                "last_error": row.last_error,
+                "next_attempt_at": normalize_utc(row.next_attempt_at).isoformat(),
+            }
+            for row in pending_rows
+        ],
+    }
+
+
+def _status(db: Session) -> dict:
+    remotes = db.scalars(select(RemoteInstance).order_by(RemoteInstance.id)).all()
+    mode = identity.federation_mode(db)
+    outbox_status = _outbox_page(db)
     return {
         "mode": mode,
         "enabled": mode == identity.MODE_FEDERATED,
@@ -142,6 +208,12 @@ def _status(db: Session) -> dict:
         "name": identity.instance_name(),
         "discovery": discovery.WELL_KNOWN_PATH,
         "instances": [_serialize(remote) for remote in remotes],
+        "blocked_instances": [
+            _serialize_blocked(blocked)
+            for blocked in db.scalars(
+                select(BlockedRemoteInstance).order_by(BlockedRemoteInstance.id)
+            ).all()
+        ],
         "requests": [
             _serialize_request(pending)
             for pending in db.scalars(
@@ -149,12 +221,7 @@ def _status(db: Session) -> dict:
             ).all()
         ],
         # Deliveries a peer could not take yet: retried in the background.
-        "outbox": {
-            "pending": int(pending_deliveries),
-            "next_attempt_at": (
-                normalize_utc(next_delivery).isoformat() if next_delivery else None
-            ),
-        },
+        "outbox": outbox_status,
     }
 
 
@@ -372,6 +439,24 @@ def _notify_unpair(db: Session, remote: RemoteInstance) -> bool:
     return status == 200
 
 
+def _purge_instance_records(db: Session, instance_id: str) -> None:
+    """Remove every friendship, share, grant and queued delivery for a peer."""
+    purge_instance(db, instance_id)
+    db.execute(delete(FederationNonce).where(FederationNonce.instance_id == instance_id))
+    db.execute(delete(RemoteFriendship).where(RemoteFriendship.instance_id == instance_id))
+    db.execute(delete(RemoteAudioGrant).where(RemoteAudioGrant.instance_id == instance_id))
+    db.execute(delete(RemotePlaylistShare).where(RemotePlaylistShare.instance_id == instance_id))
+    jam_wire.purge_instance_references(db, instance_id)
+    jam_wire.purge_instance_participants(db, instance_id)
+    db.execute(delete(SharedRemotePlaylist).where(SharedRemotePlaylist.instance_id == instance_id))
+    db.execute(delete(RemoteLibraryShare).where(RemoteLibraryShare.instance_id == instance_id))
+    db.execute(delete(SharedRemoteLibrary).where(SharedRemoteLibrary.instance_id == instance_id))
+    db.execute(delete(RemoteItemShare).where(RemoteItemShare.instance_id == instance_id))
+    db.execute(delete(SharedRemoteItem).where(SharedRemoteItem.instance_id == instance_id))
+    db.execute(delete(FederationOutbox).where(FederationOutbox.instance_id == instance_id))
+    db.execute(delete(PairingRequest).where(PairingRequest.instance_id == instance_id))
+
+
 @router.get("/.well-known/auralith")
 def well_known(db: Annotated[Session, Depends(db_session)]):
     """Public identity: what another instance reads before pairing.
@@ -406,6 +491,46 @@ def federation_status(
     """This instance's federation identity and the instances paired with it."""
     require_owner(user)
     return _status(db)
+
+
+@router.get("/api/federation/outbox")
+def federation_outbox_page(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=OUTBOX_STATUS_LIMIT, ge=1, le=OUTBOX_STATUS_MAX_LIMIT),
+):
+    """List one bounded page of deliveries waiting for a peer."""
+    require_owner(user)
+    return _outbox_page(db, offset, limit)
+
+
+@router.post("/api/federation/outbox/{delivery_id}/retry", status_code=202)
+def retry_federation_delivery(
+    delivery_id: int,
+    background_tasks: BackgroundTasks,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Move this peer's ordered queue forward and retry it immediately."""
+    require_owner(user)
+    delivery = db.get(FederationOutbox, delivery_id)
+    if delivery is None:
+        raise HTTPException(status_code=404, detail="Unknown federation delivery")
+
+    peer_id = delivery.instance_id
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    scheduled = db.execute(
+        update(FederationOutbox)
+        .where(FederationOutbox.instance_id == peer_id)
+        .values(next_attempt_at=now)
+    )
+    db.commit()
+    background_tasks.add_task(federation_outbox.flush_instance, peer_id)
+    return {
+        "instance_id": peer_id,
+        "scheduled": scheduled.rowcount or 0,
+    }
 
 
 @router.post("/api/federation/settings")
@@ -444,6 +569,8 @@ def add_instance(
     own_id = identity.instance_id(db)
     if found["instance_id"] == own_id:
         raise HTTPException(status_code=400, detail="That URL is this same instance")
+    if _is_blocked(db, found["instance_id"]):
+        raise HTTPException(status_code=403, detail="That instance is blocked here")
 
     remote = _find(db, found["instance_id"])
     created_secret = None
@@ -509,43 +636,73 @@ def remove_instance(
         raise HTTPException(status_code=404, detail="Unknown instance")
     peer_notified = _notify_unpair(db, remote)
     db.delete(remote)
-    db.execute(delete(FederationNonce).where(FederationNonce.instance_id == instance_id))
-    db.execute(
-        delete(RemoteFriendship).where(RemoteFriendship.instance_id == instance_id)
-    )
-    db.execute(
-        delete(RemotePlaylistShare).where(
-            RemotePlaylistShare.instance_id == instance_id
-        )
-    )
-    db.execute(
-        delete(SharedRemotePlaylist).where(
-            SharedRemotePlaylist.instance_id == instance_id
-        )
-    )
-    db.execute(
-        delete(RemoteAudioGrant).where(
-            RemoteAudioGrant.instance_id == instance_id
-        )
-    )
-    db.execute(
-        delete(RemoteLibraryShare).where(
-            RemoteLibraryShare.instance_id == instance_id
-        )
-    )
-    db.execute(
-        delete(SharedRemoteLibrary).where(
-            SharedRemoteLibrary.instance_id == instance_id
-        )
-    )
-    db.execute(
-        delete(FederationOutbox).where(
-            FederationOutbox.instance_id == instance_id
-        )
-    )
+    _purge_instance_records(db, instance_id)
     db.commit()
     logger.info("Removed instance %s (peer notified: %s)", instance_id, peer_notified)
     return {"removed": instance_id, "peer_notified": peer_notified}
+
+
+@router.post("/api/federation/instances/{instance_id}/block")
+def block_instance(
+    instance_id: str,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Block a peer, unpair it and remove all of its local federation data."""
+    require_owner(user)
+    remote = _find(db, instance_id)
+    pending = db.scalar(
+        select(PairingRequest).where(PairingRequest.instance_id == instance_id)
+    )
+    blocked = db.scalar(
+        select(BlockedRemoteInstance).where(
+            BlockedRemoteInstance.instance_id == instance_id
+        )
+    )
+    if remote is None and pending is None and blocked is None:
+        raise HTTPException(status_code=404, detail="Unknown instance")
+
+    base_url = remote.base_url if remote else pending.base_url if pending else blocked.base_url
+    name = remote.name if remote else pending.name if pending else blocked.name
+    if blocked is None:
+        db.add(
+            BlockedRemoteInstance(
+                instance_id=instance_id,
+                base_url=base_url,
+                name=name,
+            )
+        )
+    else:
+        blocked.base_url = base_url
+        blocked.name = name
+
+    peer_notified = _notify_unpair(db, remote) if remote else False
+    if remote is not None:
+        db.delete(remote)
+    _purge_instance_records(db, instance_id)
+    db.commit()
+    logger.info("Blocked federation instance %s", instance_id)
+    return {"blocked": instance_id, "peer_notified": peer_notified}
+
+
+@router.delete("/api/federation/blocked/{instance_id}")
+def unblock_instance(
+    instance_id: str,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """Allow a blocked instance to be discovered and paired again."""
+    require_owner(user)
+    blocked = db.scalar(
+        select(BlockedRemoteInstance).where(
+            BlockedRemoteInstance.instance_id == instance_id
+        )
+    )
+    if blocked is None:
+        raise HTTPException(status_code=404, detail="Instance is not blocked")
+    db.delete(blocked)
+    db.commit()
+    return {"unblocked": instance_id}
 
 
 @router.post(PAIR_PATH, status_code=201)
@@ -598,6 +755,9 @@ def pair_from_peer(
         )
     except signing.FederationAuthError as error:
         raise HTTPException(status_code=401, detail=str(error)) from error
+
+    if _is_blocked(db, found["instance_id"]):
+        raise HTTPException(status_code=403, detail="That instance is blocked here")
 
     remote = _find(db, payload.instance_id)
     if remote is None:
@@ -813,25 +973,7 @@ async def unpair_instance(
     )
     sender = remote.instance_id
     db.delete(remote)
-    db.execute(delete(FederationNonce).where(FederationNonce.instance_id == sender))
-    db.execute(
-        delete(RemoteFriendship).where(RemoteFriendship.instance_id == sender)
-    )
-    db.execute(
-        delete(RemotePlaylistShare).where(RemotePlaylistShare.instance_id == sender)
-    )
-    db.execute(
-        delete(SharedRemotePlaylist).where(SharedRemotePlaylist.instance_id == sender)
-    )
-    db.execute(
-        delete(RemoteLibraryShare).where(RemoteLibraryShare.instance_id == sender)
-    )
-    db.execute(
-        delete(SharedRemoteLibrary).where(SharedRemoteLibrary.instance_id == sender)
-    )
-    db.execute(
-        delete(FederationOutbox).where(FederationOutbox.instance_id == sender)
-    )
+    _purge_instance_records(db, sender)
     db.commit()
     logger.info("Instance %s ended the pairing", sender)
     return {"unpaired": sender}

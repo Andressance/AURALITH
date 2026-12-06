@@ -8,17 +8,40 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.api.deps import current_user, db_session
-from apps.api.models import Jam, JamParticipant, JamQueueItem, Session as UserSession, Track, User, normalize_utc
+from apps.api.infrastructure.federation import jams as jam_wire
+from apps.api.infrastructure.federation import identity
+from apps.api.infrastructure.federation.friendship import (
+    RemoteDeliveryError,
+    accepted_friend,
+    deliver,
+)
+from apps.api.models import (
+    Jam,
+    JamParticipant,
+    JamQueueItem,
+    JamRemoteParticipant,
+    Playlist,
+    PlaylistTrack,
+    RemoteInstance,
+    RemotePlaylistShare,
+    RemoteFriendship,
+    Session as UserSession,
+    Track,
+    User,
+    normalize_utc,
+)
 from apps.api.runtime import SessionLocal
 from apps.api.serializers import track_to_dict, user_profile
 
 router = APIRouter()
 
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+MAX_FEDERATED_JAM_PARTICIPANTS = 50
 
 
 class JamConnectionManager:
@@ -46,6 +69,12 @@ class JamConnectionManager:
 
 
 manager = JamConnectionManager()
+
+
+class FederatedJamInvite(BaseModel):
+    instance_id: str = Field(min_length=8, max_length=64)
+    remote_key: str = Field(min_length=8, max_length=32)
+    playlist_id: int = Field(ge=1)
 
 # The WebSocket handlers own the event loop; HTTP handlers are sync functions that run
 # in a worker thread, so they cannot schedule broadcasts themselves. Capturing the loop
@@ -100,6 +129,27 @@ def _state_payload(db: Session, jam: Jam) -> dict:
         .where(JamParticipant.jam_id == jam.id)
         .order_by(JamParticipant.joined_at)
     ).all()
+    remote_participant_rows = db.scalars(
+        select(JamRemoteParticipant)
+        .where(JamRemoteParticipant.jam_id == jam.id)
+        .order_by(JamRemoteParticipant.created_at)
+    ).all()
+    remote_participants = []
+    for row in remote_participant_rows:
+        if jam.federated_playlist_id is not None:
+            share = db.scalar(
+                select(RemotePlaylistShare.id).where(
+                    RemotePlaylistShare.playlist_id == jam.federated_playlist_id,
+                    RemotePlaylistShare.instance_id == row.instance_id,
+                    RemotePlaylistShare.remote_key == row.remote_key,
+                    RemotePlaylistShare.allow_audio.is_(True),
+                )
+            )
+            if not share or not accepted_friend(
+                db, jam.host_user_id, row.instance_id, row.remote_key
+            ):
+                continue
+        remote_participants.append(row)
     queue = db.execute(
         select(JamQueueItem, Track)
         .join(Track, Track.id == JamQueueItem.track_id)
@@ -118,7 +168,15 @@ def _state_payload(db: Session, jam: Jam) -> dict:
         "current_track": track_to_dict(track, db.get(User, jam.host_user_id)) if track else None,
         "is_playing": jam.is_playing,
         "position": position,
-        "participants": [user_profile(u) for _, u in participants],
+        "participants": [user_profile(u) for _, u in participants]
+        + [
+            {
+                "id": None,
+                "username": row.username,
+                "display_name": row.display_name or row.username,
+            }
+            for row in remote_participants
+        ],
         "queue": [
             {
                 "id": item.id,
@@ -150,6 +208,69 @@ def _broadcast_state(db: Session, jam: Jam) -> None:
     notify(manager.broadcast(jam.code, {"type": "state", "state": _state_payload(db, jam)}))
 
 
+def _ensure_track_in_jam(db: Session, jam: Jam, track_id: int) -> Track:
+    track = db.get(Track, track_id)
+    if track is None:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if jam.federated_playlist_id is not None:
+        member = db.scalar(
+            select(PlaylistTrack.track_id).where(
+                PlaylistTrack.playlist_id == jam.federated_playlist_id,
+                PlaylistTrack.track_id == track_id,
+            )
+        )
+        if member is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Federated jams can only play tracks from their shared playlist",
+            )
+    return track
+
+
+def apply_control_action(db: Session, jam: Jam, payload: dict) -> None:
+    action = str(payload.get("action", "")).strip().lower()
+    now = datetime.now(timezone.utc)
+    if action == "play":
+        track_id = payload.get("track_id")
+        if track_id is not None:
+            _ensure_track_in_jam(db, jam, int(track_id))
+            jam.current_track_id = int(track_id)
+        jam.is_playing = True
+        jam.position = float(payload.get("position") or 0.0)
+        jam.position_updated_at = now
+    elif action == "pause":
+        if jam.is_playing and jam.position_updated_at:
+            elapsed = (now - normalize_utc(jam.position_updated_at)).total_seconds()
+            jam.position = max(0.0, jam.position + elapsed)
+        jam.is_playing = False
+        jam.position_updated_at = now
+    elif action == "seek":
+        jam.position = float(payload.get("position") or 0.0)
+        jam.position_updated_at = now
+    elif action == "next":
+        expected = payload.get("expected_track_id")
+        if expected is not None and int(expected) != jam.current_track_id:
+            return
+        items = _queue_items(db, jam)
+        if items:
+            _ensure_track_in_jam(db, jam, items[0].track_id)
+            jam.current_track_id = items[0].track_id
+            db.delete(items[0])
+            _renumber(items[1:])
+            jam.is_playing = True
+        else:
+            jam.is_playing = False
+        jam.position = 0.0
+        jam.position_updated_at = now
+    elif action == "stop_track":
+        jam.current_track_id = None
+        jam.is_playing = False
+        jam.position = 0.0
+        jam.position_updated_at = now
+    else:
+        raise HTTPException(status_code=400, detail="Unknown action")
+
+
 @router.post("/api/jams")
 def create_jam(
     db: Annotated[Session, Depends(db_session)],
@@ -163,6 +284,113 @@ def create_jam(
     db.commit()
     db.refresh(jam)
     return {"code": jam.code, "state": _state_payload(db, jam)}
+
+
+@router.post("/api/jams/{code}/federate")
+def invite_remote_friend_to_jam(
+    code: str,
+    payload: FederatedJamInvite,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    jam = _get_jam(db, code)
+    if jam.host_user_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the host can invite remote friends")
+    remote = db.scalar(
+        select(RemoteInstance).where(
+            RemoteInstance.instance_id == payload.instance_id,
+            RemoteInstance.status == "paired",
+        )
+    )
+    if remote is None or not remote.secret:
+        raise HTTPException(status_code=404, detail="Paired instance not found")
+    if not identity.supports(remote, "federated-jams"):
+        raise HTTPException(status_code=409, detail="That instance does not support federated jams")
+    friendship_row = db.scalar(
+        select(RemoteFriendship).where(
+            RemoteFriendship.user_id == user.id,
+            RemoteFriendship.instance_id == remote.instance_id,
+            RemoteFriendship.remote_key == payload.remote_key,
+            RemoteFriendship.status == "accepted",
+        )
+    )
+    if friendship_row is None:
+        raise HTTPException(status_code=403, detail="The recipient is not an accepted friend")
+    playlist = db.get(Playlist, payload.playlist_id)
+    if playlist is None or playlist.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Playlist not found")
+    share = db.scalar(
+        select(RemotePlaylistShare).where(
+            RemotePlaylistShare.playlist_id == playlist.id,
+            RemotePlaylistShare.instance_id == remote.instance_id,
+            RemotePlaylistShare.remote_key == payload.remote_key,
+        )
+    )
+    if share is None or not share.allow_audio:
+        raise HTTPException(
+            status_code=403,
+            detail="Share this playlist with audio enabled before inviting a friend",
+        )
+    if jam.federated_playlist_id not in {None, playlist.id}:
+        raise HTTPException(status_code=409, detail="This jam is linked to another playlist")
+    participant = db.scalar(
+        select(JamRemoteParticipant).where(
+            JamRemoteParticipant.jam_id == jam.id,
+            JamRemoteParticipant.instance_id == remote.instance_id,
+            JamRemoteParticipant.remote_key == payload.remote_key,
+        )
+    )
+    if participant is None:
+        remote_count = db.scalar(
+            select(func.count(JamRemoteParticipant.id)).where(
+                JamRemoteParticipant.jam_id == jam.id
+            )
+        ) or 0
+        if remote_count >= MAX_FEDERATED_JAM_PARTICIPANTS:
+            raise HTTPException(status_code=409, detail="This jam has reached its remote guest limit")
+    if jam.current_track_id is not None:
+        _ensure_track_in_jam(db, jam, jam.current_track_id)
+    for item in _queue_items(db, jam):
+        _ensure_track_in_jam(db, jam, item.track_id)
+
+    jam.federated_playlist_id = playlist.id
+    status, body = 0, {}
+    try:
+        status, body = deliver(
+            db,
+            remote,
+            jam_wire.INVITE_PATH,
+            {
+                "to_key": payload.remote_key,
+                "owner_key": identity.user_federation_key(db, user),
+                "code": jam.code,
+                "playlist_id": playlist.id,
+                "host_username": user.username,
+                "host_display_name": user.display_name or user.username,
+                "playlist_name": playlist.name,
+            },
+        )
+    except RemoteDeliveryError as error:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=f"Could not invite friend: {error}") from error
+    if status != 200:
+        db.rollback()
+        raise HTTPException(
+            status_code=502,
+            detail=str(body.get("detail") or "The remote instance refused the invitation"),
+        )
+    if participant is None:
+        participant = JamRemoteParticipant(
+            jam_id=jam.id,
+            instance_id=remote.instance_id,
+            remote_key=payload.remote_key,
+            username=friendship_row.remote_username,
+            display_name=friendship_row.remote_display_name,
+        )
+        db.add(participant)
+    db.commit()
+    _broadcast_state(db, jam)
+    return {"ok": True, "code": jam.code, "playlist_name": playlist.name}
 
 
 @router.post("/api/jams/join")
@@ -208,9 +436,7 @@ def add_to_queue(
 ):
     jam = _get_jam(db, code)
     _participant(db, jam, user)
-    track = db.get(Track, payload.get("track_id"))
-    if not track:
-        raise HTTPException(status_code=404, detail="Track not found")
+    track = _ensure_track_in_jam(db, jam, payload.get("track_id"))
     item = JamQueueItem(jam_id=jam.id, track_id=track.id, position=0, added_by=user.id)
     db.add(item)
     db.flush()
@@ -278,48 +504,7 @@ def control_jam(
 ):
     jam = _get_jam(db, code)
     _participant(db, jam, user)
-    action = str(payload.get("action", "")).strip().lower()
-    now = datetime.now(timezone.utc)
-    if action == "play":
-        track_id = payload.get("track_id")
-        if track_id is not None:
-            jam.current_track_id = track_id
-        jam.is_playing = True
-        jam.position = float(payload.get("position") or 0.0)
-        jam.position_updated_at = now
-    elif action == "pause":
-        # Freeze the position at the moment of pausing.
-        if jam.is_playing and jam.position_updated_at:
-            elapsed = (now - normalize_utc(jam.position_updated_at)).total_seconds()
-            jam.position = max(0.0, jam.position + elapsed)
-        jam.is_playing = False
-        jam.position_updated_at = now
-    elif action == "seek":
-        jam.position = float(payload.get("position") or 0.0)
-        jam.position_updated_at = now
-    elif action == "next":
-        # Every client reports "ended", so only advance if it is still the track they heard.
-        expected = payload.get("expected_track_id")
-        if expected is not None and int(expected) != jam.current_track_id:
-            return {"ok": True}
-        items = _queue_items(db, jam)
-        if items:
-            jam.current_track_id = items[0].track_id
-            db.delete(items[0])
-            _renumber(items[1:])
-            jam.is_playing = True
-        else:
-            # Nothing queued: stop instead of replaying the same track for everyone.
-            jam.is_playing = False
-        jam.position = 0.0
-        jam.position_updated_at = now
-    elif action == "stop_track":
-        jam.current_track_id = None
-        jam.is_playing = False
-        jam.position = 0.0
-        jam.position_updated_at = now
-    else:
-        raise HTTPException(status_code=400, detail="Unknown action")
+    apply_control_action(db, jam, payload)
     db.commit()
     db.refresh(jam)
     _broadcast_state(db, jam)
@@ -336,6 +521,9 @@ def end_jam(
     if jam.host_user_id != user.id:
         raise HTTPException(status_code=403, detail="Only the host can end the jam")
     jam.status = "ended"
+    db.query(JamRemoteParticipant).filter(
+        JamRemoteParticipant.jam_id == jam.id
+    ).delete(synchronize_session=False)
     db.commit()
     notify(
         manager.broadcast(jam.code, {"type": "ended"})

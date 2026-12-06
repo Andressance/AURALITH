@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,13 @@ from fastapi.testclient import TestClient
 
 from apps.api.app import app
 from apps.api.infrastructure.federation import discovery, identity, signing
-from apps.api.models import FederationNonce, InstanceSetting, RemoteInstance
+from apps.api.infrastructure.federation import outbox as federation_outbox
+from apps.api.models import (
+    FederationNonce,
+    FederationOutbox,
+    InstanceSetting,
+    RemoteInstance,
+)
 from apps.api.runtime import SessionLocal
 
 client = TestClient(app)
@@ -56,6 +63,7 @@ def login():
 
 def _clear_federation_rows():
     with SessionLocal() as db:
+        db.execute(delete(FederationOutbox))
         db.execute(delete(FederationNonce))
         db.execute(delete(RemoteInstance))
         # Drop the owner's stored choice too, so each test starts from the env.
@@ -106,7 +114,7 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["protocol"] == identity.PROTOCOL_VERSION == 10
+    assert payload["protocol"] == identity.PROTOCOL_VERSION == 14
     assert payload["federation"] is True
     assert len(payload["instance_id"]) == 32
     assert payload["discovery"] == "/.well-known/auralith"
@@ -119,6 +127,10 @@ def test_discovery_endpoint_is_public_and_never_leaks_the_secret(federation):
     assert "remote-library-audio" in payload["features"]
     assert "remote-items" in payload["features"]
     assert "remote-profiles" in payload["features"]
+    assert "public-playlists" in payload["features"]
+    assert "remote-playlist-downloads" in payload["features"]
+    assert "federated-jams" in payload["features"]
+    assert "public-track-search" in payload["features"]
     assert "secret" not in response.text.lower()
 
 
@@ -327,6 +339,161 @@ def test_private_and_reserved_addresses_are_refused(address):
 
 def test_a_public_address_is_allowed():
     assert discovery.is_public_address("8.8.8.8") is True
+
+
+def test_public_host_validation_returns_the_addresses_to_pin(monkeypatch):
+    monkeypatch.setattr(
+        discovery.socket,
+        "getaddrinfo",
+        lambda hostname, port: [
+            (2, 1, 6, "", ("8.8.8.8", 0)),
+            (2, 1, 6, "", ("1.1.1.1", 0)),
+        ],
+    )
+
+    assert discovery.assert_public_host("peer.example") == ("8.8.8.8", "1.1.1.1")
+
+
+def test_outbox_delivery_is_kept_after_the_fast_retry_window(federation):
+    with SessionLocal() as db:
+        row = FederationOutbox(
+            instance_id="remote-alpha-1",
+            resource="playlist:12:remote-key",
+            path="/api/federation/playlists/revoke",
+            payload="{}",
+            attempts=federation_outbox.MAX_ATTEMPTS - 1,
+            next_attempt_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(row)
+        db.commit()
+        row_id = row.id
+
+        federation_outbox._reschedule(db, row, "peer unavailable")
+        db.commit()
+        saved = db.get(FederationOutbox, row_id)
+
+        assert saved is not None
+        assert saved.attempts == federation_outbox.MAX_ATTEMPTS
+        assert saved.last_error == "peer unavailable"
+        assert saved.next_attempt_at > datetime.now(timezone.utc).replace(tzinfo=None)
+
+        federation_outbox._reschedule(db, saved, "peer still unavailable")
+        db.commit()
+        saved = db.get(FederationOutbox, row_id)
+        assert saved is not None
+        assert saved.attempts == federation_outbox.MAX_ATTEMPTS
+
+
+def test_federation_status_exposes_pending_delivery_details(federation):
+    with SessionLocal() as db:
+        db.add(
+            RemoteInstance(
+                instance_id="pending-peer-1",
+                base_url="https://peer.example",
+                name="Peer pendiente",
+                status="paired",
+                secret="s" * 40,
+            )
+        )
+        db.add(
+            FederationOutbox(
+                instance_id="pending-peer-1",
+                resource="playlist:12:remote-key",
+                path="/api/federation/playlists/revoke",
+                payload="{}",
+                attempts=20,
+                next_attempt_at=(
+                    datetime.now(timezone.utc).replace(tzinfo=None)
+                    + timedelta(minutes=30)
+                ),
+                last_error="HTTP 503",
+            )
+        )
+        db.commit()
+
+    login()
+    response = client.get("/api/federation")
+    assert response.status_code == 200
+    outbox = response.json()["outbox"]
+    assert outbox["pending"] == 1
+    assert outbox["has_more"] is False
+    assert len(outbox["deliveries"]) == 1
+    delivery = outbox["deliveries"][0]
+    assert delivery["instance_id"] == "pending-peer-1"
+    assert delivery["instance_name"] == "Peer pendiente"
+    assert delivery["path"] == "/api/federation/playlists/revoke"
+    assert delivery["attempts"] == 20
+    assert delivery["last_error"] == "HTTP 503"
+    assert delivery["next_attempt_at"]
+
+
+def test_federation_outbox_pages_through_the_full_queue(federation):
+    next_attempt = datetime.now(timezone.utc).replace(tzinfo=None)
+    with SessionLocal() as db:
+        for index in range(12):
+            db.add(
+                FederationOutbox(
+                    instance_id="pending-peer-1",
+                    resource=f"playlist:{index}:remote-key",
+                    path="/api/federation/playlists/receive",
+                    payload="{}",
+                    attempts=index,
+                    next_attempt_at=next_attempt + timedelta(seconds=index),
+                )
+            )
+        db.commit()
+
+    login()
+    first = client.get("/api/federation/outbox?offset=0&limit=10").json()
+    second = client.get("/api/federation/outbox?offset=10&limit=10").json()
+
+    assert first["pending"] == second["pending"] == 12
+    assert len(first["deliveries"]) == 10
+    assert first["has_more"] is True
+    assert len(second["deliveries"]) == 2
+    assert second["has_more"] is False
+    first_ids = {row["id"] for row in first["deliveries"]}
+    second_ids = {row["id"] for row in second["deliveries"]}
+    assert first_ids.isdisjoint(second_ids)
+
+
+def test_owner_can_retry_an_instance_queue(monkeypatch, federation):
+    future = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
+    with SessionLocal() as db:
+        rows = [
+            FederationOutbox(
+                instance_id=instance_id,
+                resource=f"playlist:{index}:remote-key",
+                path="/api/federation/playlists/revoke",
+                payload="{}",
+                attempts=20,
+                next_attempt_at=future,
+            )
+            for instance_id, index in (
+                ("retry-peer-1", 1),
+                ("retry-peer-1", 2),
+                ("other-peer-1", 3),
+            )
+        ]
+        db.add_all(rows)
+        db.commit()
+        delivery_id = rows[0].id
+
+    flushed = []
+    monkeypatch.setattr(federation_outbox, "flush_instance", flushed.append)
+    login()
+    response = client.post(f"/api/federation/outbox/{delivery_id}/retry")
+
+    assert response.status_code == 202
+    assert response.json() == {"instance_id": "retry-peer-1", "scheduled": 2}
+    assert flushed == ["retry-peer-1"]
+    with SessionLocal() as db:
+        queued = db.query(FederationOutbox).order_by(FederationOutbox.id).all()
+        retry_rows = [row for row in queued if row.instance_id == "retry-peer-1"]
+        untouched = next(row for row in queued if row.instance_id == "other-peer-1")
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        assert all(row.next_attempt_at <= now for row in retry_rows)
+        assert untouched.next_attempt_at == future
 
 
 def test_discovery_requires_federation_and_a_known_protocol():

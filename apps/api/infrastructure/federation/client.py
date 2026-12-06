@@ -10,26 +10,27 @@ never checked.
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
 from apps.api.infrastructure.federation import discovery, signing
+from apps.api.infrastructure.federation.pinned_http import open_pinned
 
 TIMEOUT_SECONDS = 5
 MAX_BODY_BYTES = 64 * 1024
 USER_AGENT = "Auralith-federation/1"
+MAX_AUDIO_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 
 class FederationClientError(Exception):
     """The peer could not be reached or answered something unusable."""
 
 
-class _RejectRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class AudioDownloadTooLarge(FederationClientError):
+    """The peer's audio object exceeds the receiver's configured limit."""
 
 
-def _open(request: Request, timeout: int):
-    return build_opener(_RejectRedirects()).open(request, timeout=timeout)
+def _open(request: Request, timeout: int, addresses: tuple[str, ...]):
+    return open_pinned(request, addresses, timeout)
 
 
 def _read_body(response, max_bytes: int = MAX_BODY_BYTES) -> dict:
@@ -46,17 +47,17 @@ def _read_body(response, max_bytes: int = MAX_BODY_BYTES) -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def _check_target(base_url: str) -> str:
+def _check_target(base_url: str) -> tuple[str, tuple[str, ...]]:
     """Normalise and vet a peer URL, reporting every refusal the same way."""
     try:
         url = discovery.normalize_base_url(base_url)
         parsed = urlparse(url)
-        discovery.assert_public_host(
+        addresses = discovery.assert_public_host(
             parsed.hostname, test_origin=discovery.is_test_origin(parsed)
         )
     except discovery.DiscoveryError as error:
         raise FederationClientError(str(error)) from error
-    return url
+    return url, addresses
 
 
 def post_json(
@@ -66,7 +67,7 @@ def post_json(
     timeout: int = TIMEOUT_SECONDS,
 ) -> tuple[int, dict]:
     """POST a JSON body without a signature (pairing is the only such call)."""
-    url = _check_target(base_url)
+    url, addresses = _check_target(base_url)
     body = json.dumps(payload or {}).encode("utf-8")
     request = Request(
         url + path,
@@ -79,7 +80,7 @@ def post_json(
         },
     )
     try:
-        response = _open(request, timeout)
+        response = _open(request, timeout, addresses)
     except HTTPError as error:
         return error.code, _safe_error_body(error)
     except (URLError, OSError) as error:
@@ -97,7 +98,7 @@ def post_signed(
     max_bytes: int = MAX_BODY_BYTES,
 ) -> tuple[int, dict]:
     """POST a JSON body with the federation signature headers of this instance."""
-    url = _check_target(base_url)
+    url, addresses = _check_target(base_url)
     body = json.dumps(payload or {}).encode("utf-8")
     headers = signing.signature_headers(secret, instance_id, "POST", path, body)
     headers.update(
@@ -109,12 +110,62 @@ def post_signed(
     )
     request = Request(url + path, data=body, method="POST", headers=headers)
     try:
-        response = _open(request, timeout)
+        response = _open(request, timeout, addresses)
     except HTTPError as error:
         return error.code, _safe_error_body(error)
     except (URLError, OSError) as error:
         raise FederationClientError("Could not reach that instance") from error
     return response.status, _read_body(response, max_bytes)
+
+
+def get_audio_bytes(
+    base_url: str,
+    stream_path: str,
+    *,
+    max_bytes: int = MAX_AUDIO_DOWNLOAD_BYTES,
+    timeout: int = 30,
+) -> tuple[bytes, str]:
+    """Fetch one bounded audio grant from the paired peer without redirects."""
+    if (
+        not stream_path.startswith("/api/federation/audio/")
+        or "?" in stream_path
+        or "#" in stream_path
+        or ".." in stream_path.split("/")
+    ):
+        raise FederationClientError("The other instance returned an invalid audio path")
+    url, addresses = _check_target(base_url)
+    request = Request(
+        url + stream_path,
+        method="GET",
+        headers={"Accept": "audio/mpeg, audio/flac", "User-Agent": USER_AGENT},
+    )
+    try:
+        response = _open(request, timeout, addresses)
+    except HTTPError as error:
+        raise FederationClientError(
+            f"The other instance refused the audio (HTTP {error.code})"
+        ) from error
+    except (URLError, OSError) as error:
+        raise FederationClientError("Could not reach that instance") from error
+    with response:
+        if response.status != 200:
+            raise FederationClientError(
+                f"The other instance refused the audio (HTTP {response.status})"
+            )
+        length = response.headers.get("Content-Length")
+        if length:
+            try:
+                if int(length) > max_bytes:
+                    raise AudioDownloadTooLarge("The audio file exceeds the download limit")
+            except ValueError as error:
+                raise FederationClientError("The other instance returned an invalid size") from error
+        content = response.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise AudioDownloadTooLarge("The audio file exceeds the download limit")
+        content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if content_type not in {"audio/mpeg", "audio/flac"}:
+        raise FederationClientError("The other instance returned an unsupported audio type")
+    return content, content_type
 
 
 def _safe_error_body(error: HTTPError) -> dict:

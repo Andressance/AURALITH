@@ -19,8 +19,11 @@ from sqlalchemy.orm import Session
 
 from apps.api.deps import db_session
 from apps.api.infrastructure.federation import playlists as wire
+from apps.api.infrastructure.federation import jams as jam_wire
 from apps.api.infrastructure.federation.friendship import accepted_friend
+from apps.api.infrastructure.offline_copies import purge_playlist
 from apps.api.models import (
+    Playlist,
     RemoteInstance,
     RemotePlaylistShare,
     SharedRemotePlaylist,
@@ -44,6 +47,7 @@ class RemoteTrack(BaseModel):
     album: str | None = Field(default=None, max_length=500)
     duration: int | None = None
     genre: str | None = Field(default=None, max_length=200)
+    isrc: str | None = Field(default=None, max_length=12, pattern=r"^[A-Z0-9]{12}$")
 
 
 class SharedPlaylistPayload(BaseModel):
@@ -53,6 +57,8 @@ class SharedPlaylistPayload(BaseModel):
     owner_username: str = Field(min_length=1, max_length=64)
     owner_display_name: str | None = Field(default=None, max_length=120)
     name: str = Field(min_length=1, max_length=wire.NAME_LIMIT)
+    visibility: Literal["private", "public"] = "private"
+    allow_downloads: bool = False
     role: Literal["viewer"] = "viewer"
     tracks: list[RemoteTrack] = Field(default_factory=list, max_length=wire.MAX_TRACKS)
 
@@ -65,6 +71,20 @@ class PlaylistRef(BaseModel):
 class FetchPayload(BaseModel):
     from_key: str = Field(min_length=8, max_length=64, pattern=KEY_PATTERN)
     playlist_id: int
+
+
+class PublicCatalogRequest(BaseModel):
+    limit: int = Field(default=50, ge=1, le=50)
+    offset: int = Field(default=0, ge=0, le=1_000_000)
+
+
+class PublicTrackSearchRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=200)
+    limit: int = Field(default=50, ge=1, le=50)
+
+
+class PublicFetchPayload(BaseModel):
+    playlist_id: int = Field(ge=1)
 
 
 def _now() -> datetime:
@@ -110,6 +130,8 @@ def receive_playlist(
     row.owner_username = payload.owner_username
     row.owner_display_name = payload.owner_display_name
     row.name = payload.name
+    row.visibility = payload.visibility
+    row.allow_downloads = payload.allow_downloads
     row.role = payload.role
     encoded = json.dumps([track.model_dump() for track in payload.tracks])
     if len(encoded.encode("utf-8")) > MAX_TRACKS_BYTES:
@@ -118,6 +140,13 @@ def receive_playlist(
         )
     row.tracks = encoded
     row.track_count = len(payload.tracks)
+    if not payload.allow_downloads:
+        purge_playlist(
+            db,
+            user_id=user.id,
+            instance_id=remote.instance_id,
+            playlist_id=payload.playlist_id,
+        )
     row.updated_at = _now()
     db.commit()
     logger.info(
@@ -144,9 +173,16 @@ def revoke_playlist(
             SharedRemotePlaylist.remote_playlist_id == payload.playlist_id,
         )
     )
+    purge_playlist(
+        db,
+        user_id=user.id,
+        instance_id=remote.instance_id,
+        playlist_id=payload.playlist_id,
+    )
     if row is not None:
+        jam_wire.purge_playlist_reference(db, row.id)
         db.delete(row)
-        db.commit()
+    db.commit()
     return {"ok": True}
 
 
@@ -169,3 +205,46 @@ def fetch_playlist(
     body = wire.payload(db, share)
     body.pop("to_key", None)
     return {"playlist": body}
+
+
+@router.post(
+    wire.PUBLIC_PATH,
+    dependencies=[Depends(signed_instance)],
+)
+def list_public_playlists(
+    payload: PublicCatalogRequest,
+    db: Annotated[Session, Depends(db_session)],
+):
+    """Expose a bounded catalogue containing public playlists only."""
+    return wire.public_catalog(db, payload.limit, payload.offset)
+
+
+@router.post(
+    wire.PUBLIC_FETCH_PATH,
+    dependencies=[Depends(signed_instance)],
+)
+def fetch_public_playlist(
+    payload: PublicFetchPayload,
+    db: Annotated[Session, Depends(db_session)],
+):
+    playlist = db.scalar(
+        select(Playlist).where(
+            Playlist.id == payload.playlist_id,
+            Playlist.visibility == "public",
+        )
+    )
+    if playlist is None:
+        raise HTTPException(status_code=404, detail="Public playlist not found")
+    return {"playlist": wire.public_payload(db, playlist)}
+
+
+@router.post(
+    wire.PUBLIC_SEARCH_PATH,
+    dependencies=[Depends(signed_instance)],
+)
+def search_public_playlist_tracks(
+    payload: PublicTrackSearchRequest,
+    db: Annotated[Session, Depends(db_session)],
+):
+    """Search metadata only for tracks already exposed in public playlists."""
+    return wire.public_search(db, payload.query, payload.limit)

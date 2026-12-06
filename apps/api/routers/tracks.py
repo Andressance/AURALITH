@@ -17,6 +17,7 @@ from apps.api.core.audio_validation import validate_audio
 from apps.api.core.playlist_import import normalize_isrc
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
 from apps.api.infrastructure.federation import items as item_wire
+from apps.api.infrastructure.musicbrainz import MusicBrainzLookupError, artist_genre
 from apps.api.media import (
     ALLOWED_SUFFIXES,
     audio_stream_response,
@@ -185,6 +186,38 @@ def list_tracks(db: Annotated[Session, Depends(db_session)], user: Annotated[Use
         statement = statement.where(Track.id.not_in(hidden_ids))
     tracks = db.scalars(statement.order_by(Track.created_at.desc()))
     return [track_to_dict(track, user) for track in tracks]
+
+
+@router.post("/api/tracks/{track_id}/enrich-genre")
+def enrich_track_genre(
+    track_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    track = db.get(Track, track_id)
+    if not track or is_track_hidden(db, user, track_id):
+        raise HTTPException(status_code=404, detail="Track not found")
+    if track.genre:
+        return {"updated": False, "found": True, "track": track_to_dict(track, user)}
+    if not track.artist:
+        return {"updated": False, "found": False, "track": track_to_dict(track, user)}
+
+    try:
+        genre = artist_genre(track.artist)
+    except MusicBrainzLookupError as error:
+        logger.warning("MusicBrainz genre lookup failed for track %s", track.id)
+        raise HTTPException(status_code=502, detail="MusicBrainz lookup unavailable") from error
+
+    if genre:
+        track.genre = genre
+        db.commit()
+        db.refresh(track)
+    return {
+        "updated": bool(genre),
+        "found": bool(genre),
+        "track": track_to_dict(track, user),
+    }
+
 
 @router.get("/api/tracks/{track_id}/cover")
 async def track_cover(

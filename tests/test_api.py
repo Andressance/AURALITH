@@ -174,6 +174,42 @@ def test_search_and_playlist_track_operations():
     assert client.delete(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code == 200
 
 
+def test_track_genre_enrichment_is_persisted(monkeypatch):
+    login()
+    key = "test-genre-enrichment.mp3"
+    storage.upload(key, b"genre-enrichment", "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+        owner = db.query(User).filter(User.username == "owner").first()
+        track = Track(
+            user_id=owner.id,
+            title="Genre test",
+            artist="The Test Artist",
+            sha256="genre-enrichment-test",
+            file_name="genre-test.mp3",
+            stored_path=key,
+            mime_type="audio/mpeg",
+        )
+        db.add(track)
+        db.commit()
+        track_id = track.id
+
+    calls = []
+
+    def fake_artist_genre(artist):
+        calls.append(artist)
+        return "indie rock"
+
+    monkeypatch.setattr("apps.api.routers.tracks.artist_genre", fake_artist_genre)
+    response = client.post(f"/api/tracks/{track_id}/enrich-genre")
+    assert response.status_code == 200
+    assert response.json()["updated"] is True
+    assert response.json()["track"]["genre"] == "indie rock"
+    assert calls == ["The Test Artist"]
+    with SessionLocal() as db:
+        assert db.get(Track, track_id).genre == "indie rock"
+
+
 def test_owner_can_create_activate_revoke_and_delete_guest():
     login()
     created = client.post("/api/owner/invitations", json={"display_name": "Invitado prueba"})

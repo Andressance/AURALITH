@@ -13,6 +13,84 @@ function fold(value) {
     .trim();
 }
 
+function recordingKey(track, source = "unknown") {
+  const isrc = String(track?.isrc ?? "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
+  if (/^[A-Z]{2}[A-Z0-9]{3}\d{7}$/.test(isrc)) return `isrc:${isrc}`;
+
+  const title = fold(track?.title);
+  const artist = fold(track?.artist);
+  if (title && artist) return `name:${title}|${artist}`;
+
+  const album = fold(track?.album);
+  if (title && album) {
+    return `unknown-artist:${title}|${album}|${Number(track?.duration) || 0}`;
+  }
+  return `${source}:${track?.id ?? `${title}|${artist}|${album}`}`;
+}
+
+export function groupFederatedTracks(localTracks, remoteMatches) {
+  const groups = new Map();
+  const getGroup = (track, source) => {
+    const key = recordingKey(track, source);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, track, localTrack: null, sources: [], sourceIds: new Set() };
+      groups.set(key, group);
+    }
+    return group;
+  };
+
+  for (const track of localTracks || []) {
+    const group = getGroup(track, `local:${track?.id}`);
+    const sourceId = `local:${track?.id}`;
+    if (!group.sourceIds.has(sourceId)) {
+      group.localTrack ||= track;
+      group.sources.push({
+        type: "local",
+        track,
+        instance_name: "Esta instancia",
+        latency_ms: 0,
+        source_id: sourceId
+      });
+      group.sourceIds.add(sourceId);
+    }
+  }
+
+  for (const match of remoteMatches || []) {
+    const track = match?.track;
+    if (!track?.id || !match?.instance_id) continue;
+    const group = getGroup(track, `remote:${match.instance_id}:${track.id}`);
+    const sourceId = `remote:${match.instance_id}:${track.id}`;
+    if (group.sourceIds.has(sourceId)) continue;
+    if (!group.localTrack && !group.sources.length) group.track = track;
+    group.sources.push({
+      type: "remote",
+      track,
+      instance_id: match.instance_id,
+      instance_name: match.instance_name || match.instance_id,
+      playlist_id: match.playlist_id,
+      playlist_name: match.playlist_name,
+      latency_ms: Number(match.latency_ms) || 0,
+      can_stream: match.can_stream !== false,
+      source_id: sourceId
+    });
+    group.sourceIds.add(sourceId);
+  }
+
+  return [...groups.values()]
+    .map(({ sourceIds, ...group }) => ({
+      ...group,
+      sources: group.sources.sort((a, b) =>
+        (a.type === "local" ? -1 : 0) - (b.type === "local" ? -1 : 0) ||
+        a.latency_ms - b.latency_ms ||
+        a.instance_name.localeCompare(b.instance_name, "es")
+      )
+    }))
+    .sort((a, b) =>
+      String(a.track?.title || "").localeCompare(String(b.track?.title || ""), "es")
+    );
+}
+
 export function artistName(track) {
   const value = typeof track?.artist === "string" ? track.artist.trim() : "";
   return value || UNKNOWN_ARTIST;

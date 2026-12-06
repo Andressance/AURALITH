@@ -112,6 +112,21 @@ def _usable(url: str, timeout_seconds: float, probe) -> tuple[str | None, str]:
     return error, url
 
 
+def _failure_reason(url: str, error: str) -> str:
+    """Include the failed endpoint without retaining URL credentials."""
+    parts = urlsplit(url)
+    hostname = parts.hostname
+    if not hostname:
+        return error
+    try:
+        port = parts.port
+    except ValueError:
+        return error
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    endpoint = f"{host}:{port}" if port is not None else host
+    return f"{endpoint}: {error}"
+
+
 def probe_database(url: str, timeout_seconds: float = 10) -> str | None:
     """Return None when the database answers, or the error that stopped it."""
     try:
@@ -230,6 +245,12 @@ def resolve_database(
     if standby_error is not None:
         raise DatabaseUnavailableError(
             "Neither database answered. Primary: "
-            f"{error[:300]} Standby: {standby_error[:300]}"
+            f"{_failure_reason(primary_url, error)[:300]} Standby: "
+            f"{_failure_reason(standby_url, standby_error)[:300]}"
         )
-    return DatabaseChoice(url=standby, standby_url="", failover=True, reason=error[:300])
+    return DatabaseChoice(
+        url=standby,
+        standby_url="",
+        failover=True,
+        reason=_failure_reason(primary_url, error)[:300],
+    )

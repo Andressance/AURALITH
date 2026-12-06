@@ -12,8 +12,9 @@ import os
 import socket
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request
 
+from apps.api.infrastructure.federation.pinned_http import open_pinned
 from apps.api.infrastructure.federation.identity import (
     PROTOCOL_VERSION,
     clean_features,
@@ -97,12 +98,11 @@ def is_public_address(value: str) -> bool:
     return address.is_global and not address.is_multicast
 
 
-def assert_public_host(hostname: str | None, test_origin: bool = False) -> None:
+def assert_public_host(
+    hostname: str | None, test_origin: bool = False
+) -> tuple[str, ...]:
     if not hostname:
         raise DiscoveryError("Instance URL has no host")
-    if test_origin:
-        # A development instance explicitly listed this loopback origin.
-        return
     try:
         infos = socket.getaddrinfo(hostname, None)
     except OSError as error:
@@ -111,18 +111,21 @@ def assert_public_host(hostname: str | None, test_origin: bool = False) -> None:
     if not addresses:
         raise DiscoveryError("Could not resolve the instance host")
     for value in addresses:
-        if not is_public_address(value):
+        address = ipaddress.ip_address(value.split("%")[0])
+        if test_origin:
+            if not address.is_loopback:
+                raise DiscoveryError("Test instance URL must resolve to loopback")
+        elif not is_public_address(value):
             raise DiscoveryError("Instance URL points to a private or reserved address")
+    # Keep resolver order for sensible IPv4/IPv6 fallback, while pinning every
+    # candidate so the socket cannot resolve the hostname a second time.
+    return tuple(dict.fromkeys(info[4][0] for info in infos if info[4]))
 
 
-class _RejectRedirects(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # A redirect could point at an internal address that was never checked.
-        return None
-
-
-def _open(request: Request, timeout: int = TIMEOUT_SECONDS):
-    return build_opener(_RejectRedirects()).open(request, timeout=timeout)
+def _open(
+    request: Request, timeout: int, addresses: tuple[str, ...]
+):
+    return open_pinned(request, addresses, timeout)
 
 
 def validate_identity(payload, base_url: str) -> dict:
@@ -158,13 +161,15 @@ def fetch_identity(raw_url: str) -> dict:
     """Read ``/.well-known/auralith`` from the instance at ``raw_url``."""
     base_url = normalize_base_url(raw_url)
     parsed = urlparse(base_url)
-    assert_public_host(parsed.hostname, test_origin=is_test_origin(parsed))
+    addresses = assert_public_host(
+        parsed.hostname, test_origin=is_test_origin(parsed)
+    )
     request = Request(
         base_url + WELL_KNOWN_PATH,
         headers={"Accept": "application/json", "User-Agent": "Auralith-federation/1"},
     )
     try:
-        response = _open(request)
+        response = _open(request, TIMEOUT_SECONDS, addresses)
     except HTTPError as error:
         raise DiscoveryError(f"Instance discovery failed with HTTP {error.code}") from error
     except (URLError, OSError) as error:

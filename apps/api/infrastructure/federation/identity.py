@@ -40,7 +40,12 @@ FEDERATION_MODE_KEY = "federation_mode"
 # 8 adds per-track audio for a granted library, with its own owner switch.
 # 9 adds sharing one track or one album on its own, with its own audio grant.
 # 10 adds a remote friend's profile, with per-user visibility and statistics.
-PROTOCOL_VERSION = 10
+# 11 added explicit offline-download grants and permissions.
+# 12 adds public playlist discovery and subscriptions.
+# 13 adds a signed search limited to tracks in public playlists.
+# 14 scopes offline-download support to remote playlists and adds playlist-bound
+#     federated jams with signed invitations, state and controls.
+PROTOCOL_VERSION = 14
 
 # What this instance announces. A peer records this list, so an action the other
 # side does not speak is never offered instead of failing with a 404.
@@ -57,6 +62,10 @@ FEDERATION_FEATURES = (
     "remote-library-audio",
     "remote-items",
     "remote-profiles",
+    "remote-playlist-downloads",
+    "public-playlists",
+    "public-track-search",
+    "federated-jams",
 )
 FEATURE_LIMIT = 32
 FEATURE_NAME_LIMIT = 64

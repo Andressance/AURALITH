@@ -20,7 +20,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from apps.api.models import RemoteAudioGrant, normalize_utc
@@ -146,6 +146,7 @@ def issue(
     playlist_id: int | None = None,
     library_owner_key: str | None = None,
     item_share_id: int | None = None,
+    download: bool = False,
     now: datetime | None = None,
     ttl_seconds: int | None = None,
 ) -> tuple[RemoteAudioGrant, str]:
@@ -164,6 +165,7 @@ def issue(
         RemoteAudioGrant.instance_id == instance_id,
         RemoteAudioGrant.listener_key == listener_key,
         RemoteAudioGrant.track_id == track_id,
+        RemoteAudioGrant.download.is_(bool(download)),
     ]
     if playlist_id is not None:
         conditions.append(RemoteAudioGrant.playlist_id == playlist_id)
@@ -197,6 +199,7 @@ def issue(
         created_at=current,
         expires_at=current + timedelta(seconds=ttl),
         requests=0,
+        download=bool(download),
     )
     db.add(grant)
     db.commit()
@@ -222,11 +225,20 @@ def find(db: Session, token: str, now: datetime | None = None) -> RemoteAudioGra
 def claim_request(
     db: Session, grant: RemoteAudioGrant, now: datetime | None = None
 ) -> bool:
-    """Count one use of a grant; ``False`` when it is expired or used up."""
-    if _naive(grant.expires_at) <= _now(now):
-        return False
-    if (grant.requests or 0) >= MAX_GRANT_REQUESTS:
-        return False
-    grant.requests = (grant.requests or 0) + 1
+    """Atomically count one use; ``False`` when expired or already used up."""
+    current = _now(now)
+    claimed = db.execute(
+        update(RemoteAudioGrant)
+        .where(
+            RemoteAudioGrant.id == grant.id,
+            RemoteAudioGrant.expires_at > current,
+            RemoteAudioGrant.requests < MAX_GRANT_REQUESTS,
+        )
+        .values(requests=RemoteAudioGrant.requests + 1)
+    )
     db.commit()
+    if claimed.rowcount != 1:
+        return False
+    # Keep callers and in-memory checks in sync with concurrent successful uses.
+    db.refresh(grant)
     return True

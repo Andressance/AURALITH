@@ -24,6 +24,30 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- An automatic "Canciones que me gustan" playlist in the sidebar and playlist
+  library, kept in sync with favorites. Queue and favorite actions now give a brief
+  animated confirmation after they succeed, with reduced-motion support.
+- Public and private playlist visibility. Owners can switch playlists between the
+  two states; paired instances can browse a bounded catalogue of public playlists,
+  add a read-only reference without becoming friends, refresh it, and stream its
+  tracks from the source. Private playlists remain available only through the
+  existing explicit shares, and a public reference disappears when refreshed after
+  its owner makes the source playlist private.
+- Offline copies of remote playlist tracks, when the source owner explicitly enables
+  downloads for a public playlist or an individual friend share. The receiver
+  validates MP3/FLAC audio, enforces a configurable per-account quota and file cap,
+  stores copies through its configured storage provider, and purges them when a
+  revocation or disabling playlist update arrives. Public playlist copies are cleaned
+  up on refresh; offline copies are served by the receiving instance, not the browser.
+- Federated jams between accepted remote friends. The host invites a friend using an
+  audio-enabled shared playlist; the recipient gets a joinable invitation, can control
+  playback and edit the queue, and receives only playlist-scoped metadata. Signed
+  requests recheck the friendship and audio share, while the browser streams through
+  the existing per-track grants. Remote clients poll room state; local jams keep their
+  WebSocket synchronization. Federation protocol version 14 announces
+  `federated-jams` and the playlist-scoped `remote-playlist-downloads` capability.
+- Federation protocol version 12, which announces public playlist discovery as
+  `public-playlists`.
 - Remote profiles with per-account privacy: each account chooses whether accepted
   remote friends can open its profile and whether it includes counts of visible
   tracks, playlists and what is shared with that friend. The signed profile endpoint
