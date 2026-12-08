@@ -100,7 +100,7 @@ Alternatively, use `AURALITH_STORAGE_PROVIDER=supabase` with Supabase Storage va
    - Copy the host from the **Connect** dialog: `aws-<n>` is a cluster index, not part of the region, and `aws-0` is not a safe default (it answers `tenant/user ... not found`). If the project is not on the configured index, the API probes the other indexes at startup.
    - Avoid the direct connection on port `5432` (`db.<ref>.supabase.co`): it is IPv6-only on the free plan and Render has no IPv6.
    - The SQLAlchemy URL should use `postgresql+psycopg://` and include `sslmode=require` when supported.
-2. Apply `supabase/migrations/202611230001_initial.sql`.
+2. Apply `supabase/migrations/202611230001_initial.sql`. On PostgreSQL the API's migrations then enable and force RLS on every public table and revoke `anon`, `authenticated` and `PUBLIC`; if you manage SQL by hand, also apply `supabase/migrations/202612080001_enable_rls_all_public_tables.sql` after the schema exists and after any change that adds tables.
 3. Create a private Supabase Storage bucket named `music`.
 4. Deploy `apps/api` to Render using `render.yaml` or the Dockerfile.
 5. Set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_STORAGE_BUCKET`, `AURALITH_OWNER_PASSWORD`, `AURALITH_CORS_ORIGINS=https://<your-vercel-app>.vercel.app`, and `AURALITH_COOKIE_SAMESITE=none`.

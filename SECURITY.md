@@ -21,7 +21,7 @@ Auralith is under active development. Report vulnerabilities privately to the re
   friendship and playlist membership, the endpoint never redirects to a long-lived
   storage URL, and granted tokens are redacted from the access log.
 - ZIP restore validates member paths and caps uncompressed size at 1 GB.
-- Supabase Storage buckets are private, public REST access is revoked by RLS, and storage URLs are not used as public redirects.
+- Supabase Storage buckets are private, and every public application table has RLS enabled with `anon`, `authenticated` and `PUBLIC` access revoked (the API uses its own privileged database connection). Default privileges stop new tables and sequences from being exposed to browser roles, and storage URLs are not used as public redirects.
 
 ## Account and library access
 
@@ -42,6 +42,7 @@ The music catalog is shared within an Auralith instance: authenticated guest acc
 - Never expose `SUPABASE_SECRET_KEY`, deprecated `SUPABASE_SERVICE_ROLE_KEY`, or cloud-storage credentials to frontend code.
 - Use a TLS reverse proxy or platform HTTPS endpoint. Put volumetric DDoS protection and edge-level request limits at the hosting provider/CDN; the in-process limiter cannot absorb network floods and is not shared across replicas.
 - Back up the database and music storage.
+- Keep the PostgreSQL RLS migration applied after schema changes. The API applies it at the head of its migrations; a manually managed Supabase database must also run `supabase/migrations/202612080001_enable_rls_all_public_tables.sql`.
 
 ## Known limitations before public release
 

@@ -8,6 +8,12 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Fixed
 
+- Tables added after the initial Supabase schema (the Alembic version table,
+  invitations, hidden tracks, jams, listening history, stats, playlist shares and
+  instance settings) were still exposed through PostgREST because only the original
+  tables had RLS. A PostgreSQL migration now enables RLS on every public table,
+  revokes `anon`, `authenticated` and `PUBLIC`, and removes their default grants for
+  future tables, without changing the API's own privileged connection.
 - An unsolicited pairing no longer becomes a peer on its own: it waits for the
   instance owner's approval, so a fake instance can only churn the request queue and
   can neither fill the peer table nor evict a legitimate pairing. Accepting is the only
