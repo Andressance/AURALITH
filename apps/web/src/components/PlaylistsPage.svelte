@@ -12,13 +12,19 @@
   export let onConfirmCandidate;
   export let onNavigate;
   export let onSelectPlaylist;
+  export let favoriteCount = 0;
+  export let onOpenFavorites;
+  export let onPlayFavorites;
   export let onToggleLibrary;
   export let onPlayPlaylist;
+  export let onSetVisibility = async () => {};
+  export let offlineStatus = "";
   export let remotePlaylists = [];
   export let remotePlaylistDetail = null;
   export let remotePlaylistsStatus = "";
   export let onOpenRemotePlaylist = () => {};
   export let onPlayRemoteTrack = () => {};
+  export let onDownloadRemoteTrack = () => {};
   export let onRefreshRemotePlaylist = () => {};
   export let onForgetRemotePlaylist = () => {};
   export let onLoadRemoteShares = async () => ({ shares: [], remote_friends: [] });
@@ -36,6 +42,16 @@
   export let onPlayRemoteItemTrack = () => {};
   export let onShareRemote = async () => ({ shares: [] });
   export let onRevokeRemoteShare = async () => ({ shares: [] });
+  export let onToggleRemoteDownload = async () => ({ shares: [] });
+  export let publicPlaylistInstances = [];
+  export let publicPlaylistInstanceId = "";
+  export let publicPlaylists = [];
+  export let publicPlaylistsTotal = 0;
+  export let publicPlaylistsStatus = "";
+  export let publicPlaylistsBusy = false;
+  export let onLoadPublicPlaylists = async () => {};
+  export let onLoadMorePublicPlaylists = async () => {};
+  export let onAddPublicPlaylist = async () => {};
 
   let sharePanel = null;
   let remoteFriends = [];
@@ -85,6 +101,20 @@
     }
   }
 
+  async function toggleShareDownloads(share) {
+    shareError = "";
+    try {
+      const data = await onToggleRemoteDownload(
+        sharePanel,
+        share.share_id,
+        !share.allow_downloads
+      );
+      remoteShares = data.shares || [];
+    } catch (cause) {
+      shareError = apiErrorMessage(cause);
+    }
+  }
+
   function handleFor(friend) {
     if (!friend.instance_url) return "";
     try {
@@ -103,6 +133,7 @@
     </div>
     <button class="primary-upload" onclick={() => playlistName = ""}>Nueva playlist</button>
   </div>
+  {#if offlineStatus}<p class="remote-status" aria-live="polite">{offlineStatus}</p>{/if}
   <div class="playlist-create-page">
     <input bind:value={playlistName} placeholder="Nombre de la playlist" aria-label="Nombre de la nueva playlist" maxlength="200" />
     <button onclick={onCreatePlaylist}>Crear</button>
@@ -144,6 +175,19 @@
     </section>
   {/if}
   <div class="playlist-grid">
+    <article class="playlist-card">
+      <button class="playlist-card-open" onclick={onOpenFavorites}>
+        <span class="favorite-cover">♥</span>
+        <strong>Canciones que me gustan</strong>
+        <small>{favoriteCount} canciones · automática</small>
+      </button>
+      <button
+        class="playlist-card-play"
+        onclick={onPlayFavorites}
+        aria-label="Reproducir Canciones que me gustan"
+        title="Reproducir Canciones que me gustan"
+      >▶</button>
+    </article>
     {#each playlists as playlist}
       <article class="playlist-card">
         <button class="playlist-card-open" onclick={() => { onNavigate("library"); onSelectPlaylist(playlist); }}>
@@ -153,7 +197,10 @@
           <span>♫</span>
         {/if}
         <strong>{playlist.name}</strong>
-        <small>{playlist.shared ? `De ${playlist.owner}${playlist.role === "editor" ? " · colaboras" : ""}` : "Playlist"}</small>
+        <small>
+          {playlist.shared ? `De ${playlist.owner}${playlist.role === "editor" ? " · colaboras" : ""}` : "Playlist"}
+          · {playlist.visibility === "public" ? "Pública" : "Privada"}
+        </small>
         </button>
         {#if playlist.shared}
           <button class="playlist-library" class:saved={playlist.saved} onclick={() => onToggleLibrary(playlist)}>
@@ -161,6 +208,9 @@
           </button>
         {:else}
           <button class="playlist-library" onclick={() => openSharePanel(playlist)}>Compartir</button>
+        <button class="playlist-library" onclick={() => onSetVisibility(playlist)}>
+          Hacer {playlist.visibility === "public" ? "privada" : "pública"}
+        </button>
         {/if}
         <button
           class="playlist-card-play"
@@ -171,6 +221,65 @@
       </article>
     {/each}
   </div>
+  {#if publicPlaylistInstances.length}
+    <section class="public-playlist-discovery">
+      <div class="page-heading remote-heading">
+        <div>
+          <span>Descubre música</span>
+          <h2>Playlists públicas</h2>
+        </div>
+        <div class="public-playlist-controls">
+          <select
+            bind:value={publicPlaylistInstanceId}
+            onchange={(event) => onLoadPublicPlaylists(event.currentTarget.value)}
+            aria-label="Instancia para explorar"
+          >
+            {#each publicPlaylistInstances as instance (instance.instance_id)}
+              <option value={instance.instance_id}>{instance.name}</option>
+            {/each}
+          </select>
+          <button onclick={() => onLoadPublicPlaylists(publicPlaylistInstanceId)} disabled={publicPlaylistsBusy}>
+            {publicPlaylistsBusy ? "Buscando…" : "Actualizar"}
+          </button>
+        </div>
+      </div>
+      {#if publicPlaylistsStatus}<p class="error">{publicPlaylistsStatus}</p>{/if}
+      {#if publicPlaylists.length}
+        <div class="playlist-grid">
+          {#each publicPlaylists as playlist (playlist.playlist_id)}
+            <article class="playlist-card remote-card">
+              <div class="playlist-card-open">
+                <span>♫</span>
+                <strong>{playlist.name}</strong>
+                <small>
+                  De {playlist.owner.display_name || playlist.owner.username} ·
+                  {playlist.track_count} pistas · Pública
+                </small>
+              </div>
+              <button
+                class="playlist-library"
+                onclick={() => onAddPublicPlaylist(publicPlaylistInstanceId, playlist)}
+                disabled={playlist.subscribed || publicPlaylistsBusy}
+              >
+                {playlist.subscribed ? "✓ Añadida a tu biblioteca" : "＋ Añadir a mi biblioteca"}
+              </button>
+            </article>
+          {/each}
+        </div>
+      {:else if !publicPlaylistsBusy && !publicPlaylistsStatus}
+        <p class="remote-status">No hay playlists públicas en esta instancia.</p>
+      {/if}
+      {#if publicPlaylists.length < publicPlaylistsTotal}
+        <button
+          class="playlist-library"
+          onclick={onLoadMorePublicPlaylists}
+          disabled={publicPlaylistsBusy}
+        >
+          {publicPlaylistsBusy ? "Cargando…" : "Cargar más playlists"}
+        </button>
+      {/if}
+    </section>
+  {/if}
   {#if remotePlaylistsStatus}<p class="error">{remotePlaylistsStatus}</p>{/if}
   {#if remotePlaylists.length}
     <div class="page-heading remote-heading">
@@ -189,6 +298,7 @@
             <small>
               De {playlist.owner.display_name} · {playlist.instance.name} ·
               {playlist.track_count} pistas
+              · {playlist.visibility === "public" ? "Pública" : "Privada"}
             </small>
           </button>
           <button class="playlist-library" onclick={() => onRefreshRemotePlaylist(playlist)}>
@@ -293,6 +403,11 @@
                 <strong>{share.user.display_name}</strong>
                 <small> · {share.user.username}@{share.user.instance_name}</small>
               </span>
+              <button
+                class:permission-enabled={share.allow_downloads}
+                aria-pressed={Boolean(share.allow_downloads)}
+                onclick={() => toggleShareDownloads(share)}
+              >{share.allow_downloads ? "Descargas permitidas" : "Permitir descargas"}</button>
               <button onclick={() => revokeShare(share)}>Dejar de compartir</button>
             </li>
           {/each}
@@ -319,7 +434,7 @@
       {#if remotePlaylistDetail.tracks.length}
         <ol>
           {#each remotePlaylistDetail.tracks as track}
-            <li class="remote-track">
+            <li class="remote-track" class:downloadable={remotePlaylistDetail.can_download}>
               <button
                 class="remote-track-play"
                 onclick={() => onPlayRemoteTrack(remotePlaylistDetail, track)}
@@ -327,6 +442,14 @@
                 aria-label={remotePlaylistDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
                 title={remotePlaylistDetail.can_stream ? `Reproducir ${track.title}` : "El origen no anuncia audio remoto"}
               >▶</button>
+              {#if remotePlaylistDetail.can_download}
+                <button
+                  class="remote-track-download"
+                  onclick={() => onDownloadRemoteTrack(remotePlaylistDetail, track)}
+                  aria-label={`Descargar ${track.title} para escuchar offline`}
+                  title="Descargar para escuchar offline"
+                >⇩</button>
+              {/if}
               <div>
                 <strong>{track.title}</strong>
                 <span>{track.artist || "Artista desconocido"}{track.album ? ` · ${track.album}` : ""}</span>

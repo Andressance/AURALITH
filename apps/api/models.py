@@ -87,6 +87,8 @@ class Playlist(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     name = Column(String, nullable=False)
     cover_path = Column(String)
+    visibility = Column(String(16), nullable=False, default="private")
+    allow_downloads = Column(Boolean, nullable=False, default=False)
 
 
 class PlaylistTrack(Base):
@@ -141,6 +143,7 @@ class Jam(Base):
     code = Column(String(12), nullable=False, unique=True, index=True)
     host_user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     status = Column(String(16), nullable=False, default="active")
+    federated_playlist_id = Column(Integer, ForeignKey("playlists.id"), nullable=True)
     current_track_id = Column(Integer, ForeignKey("tracks.id"), nullable=True)
     is_playing = Column(Boolean, nullable=False, default=False)
     position = Column(Float, nullable=False, default=0.0)
@@ -166,7 +169,48 @@ class JamQueueItem(Base):
     track_id = Column(Integer, ForeignKey("tracks.id"), nullable=False)
     position = Column(Integer, nullable=False, default=0)
     added_by = Column(Integer, ForeignKey("users.id"), nullable=True)
+    added_by_remote_key = Column(String(32), nullable=True)
+    added_by_instance_id = Column(String(64), nullable=True)
     added_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class JamRemoteParticipant(Base):
+    __tablename__ = "jam_remote_participants"
+    __table_args__ = (
+        UniqueConstraint(
+            "jam_id", "instance_id", "remote_key", name="uq_jam_remote_participant"
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    jam_id = Column(Integer, ForeignKey("jams.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    remote_key = Column(String(32), nullable=False, index=True)
+    username = Column(String(64), nullable=False)
+    display_name = Column(String(120))
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
+
+
+class RemoteJam(Base):
+    __tablename__ = "remote_jams"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "instance_id", "remote_code", name="uq_remote_jam_user_room"
+        ),
+    )
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    owner_key = Column(String(32), nullable=False, index=True)
+    remote_code = Column(String(12), nullable=False)
+    remote_playlist_id = Column(Integer, nullable=False)
+    playlist_row_id = Column(
+        Integer, ForeignKey("shared_remote_playlists.id"), nullable=False
+    )
+    host_username = Column(String(64), nullable=False)
+    host_display_name = Column(String(120))
+    joined = Column(Boolean, nullable=False, default=False)
+    status = Column(String(16), nullable=False, default="invited")
+    created_at = Column(DateTime, nullable=False, default=lambda: datetime.now(timezone.utc))
 
 
 class ListeningPlay(Base):
@@ -261,6 +305,24 @@ class RemoteInstance(Base):
     last_seen_at = Column(DateTime, nullable=True)
 
 
+class BlockedRemoteInstance(Base):
+    """An instance the owner refuses to pair with or accept requests from."""
+
+    __tablename__ = "blocked_remote_instances"
+    __table_args__ = (
+        UniqueConstraint("instance_id", name="uq_blocked_remote_instance"),
+    )
+    id = Column(Integer, primary_key=True)
+    instance_id = Column(String(64), nullable=False)
+    base_url = Column(String(255), nullable=False)
+    name = Column(String(120), nullable=True)
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
 class PairingRequest(Base):
     """An instance waiting for this owner to accept the pairing.
 
@@ -338,6 +400,7 @@ class RemotePlaylistShare(Base):
     # The owner chose to share the playlist metadata only, not its audio. Playback
     # still needs a per-track grant, but this switch turns it off entirely.
     allow_audio = Column(Boolean, nullable=False, default=True)
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     created_at = Column(
         DateTime,
         nullable=False,
@@ -376,7 +439,9 @@ class SharedRemotePlaylist(Base):
     owner_username = Column(String(64), nullable=False)
     owner_display_name = Column(String(120))
     name = Column(String(255), nullable=False)
+    visibility = Column(String(16), nullable=False, default="private")
     track_count = Column(Integer, nullable=False, default=0)
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     tracks = Column(Text, nullable=False, default="[]")
     role = Column(String(16), nullable=False, default="viewer")
     updated_at = Column(
@@ -428,6 +493,7 @@ class RemoteLibraryShare(Base):
     # Audio is a separate opt-in, so grants made before this switch keep meaning
     # "metadata only" instead of silently exposing every track.
     allow_audio = Column(Boolean, nullable=False, default=False)
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     created_at = Column(
         DateTime,
         nullable=False,
@@ -463,6 +529,7 @@ class SharedRemoteLibrary(Base):
     track_count = Column(Integer, nullable=False, default=0)
     artist_count = Column(Integer, nullable=False, default=0)
     album_count = Column(Integer, nullable=False, default=0)
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     created_at = Column(
         DateTime,
         nullable=False,
@@ -506,6 +573,7 @@ class RemoteItemShare(Base):
     track_id = Column(Integer, ForeignKey("tracks.id"), nullable=True, index=True)
     album_name = Column(String(500), nullable=True)
     album_artist = Column(String(500), nullable=True)
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     created_at = Column(
         DateTime,
         nullable=False,
@@ -550,6 +618,7 @@ class SharedRemoteItem(Base):
     album = Column(String(500), nullable=True)
     track_count = Column(Integer, nullable=False, default=0)
     tracks = Column(Text, nullable=False, default="[]")
+    allow_downloads = Column(Boolean, nullable=False, default=False)
     created_at = Column(
         DateTime,
         nullable=False,
@@ -620,6 +689,48 @@ class RemoteAudioGrant(Base):
     )
     expires_at = Column(DateTime, nullable=False, index=True)
     requests = Column(Integer, nullable=False, default=0)
+    download = Column(Boolean, nullable=False, default=False)
+
+
+class OfflineDownload(Base):
+    """A user-authorized local copy of one remotely shared track."""
+
+    __tablename__ = "offline_downloads"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "instance_id",
+            "source_type",
+            "source_id",
+            "source_track_id",
+            name="uq_offline_download_source",
+        ),
+        Index("ix_offline_downloads_owner_created", "user_id", "created_at"),
+    )
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    instance_id = Column(String(64), nullable=False, index=True)
+    owner_key = Column(String(32), nullable=False, index=True)
+    source_type = Column(String(16), nullable=False)
+    source_id = Column(String(255), nullable=False)
+    source_track_id = Column(Integer, nullable=False)
+    title = Column(String(500), nullable=False)
+    artist = Column(String(500))
+    album = Column(String(500))
+    year = Column(Integer)
+    genre = Column(String(200))
+    duration = Column(Integer)
+    isrc = Column(String(12))
+    stored_path = Column(String(1024), nullable=False)
+    storage_provider = Column(String(40))
+    mime_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
 
 
 class FederationOutbox(Base):

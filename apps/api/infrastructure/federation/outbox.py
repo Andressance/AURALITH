@@ -22,10 +22,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from apps.api.infrastructure.federation.friendship import (
-    RemoteDeliveryError,
-    deliver,
-)
+from apps.api.infrastructure.federation.friendship import deliver
 from apps.api.models import FederationOutbox, RemoteInstance, normalize_utc
 
 logger = logging.getLogger(__name__)
@@ -114,20 +111,30 @@ def _reschedule(db: Session, row: FederationOutbox, error: str) -> None:
     row.attempts += 1
     row.last_error = error[:255]
     if row.attempts >= MAX_ATTEMPTS:
-        logger.warning(
-            "Giving up on %s for %s after %s attempts: %s",
-            row.path,
-            row.instance_id,
-            row.attempts,
-            error,
-        )
-        db.delete(row)
+        # Keep the latest state, especially revocations, until the peer returns.
+        # After the fast retry window, retry at the maximum backoff indefinitely.
+        if row.attempts == MAX_ATTEMPTS:
+            logger.warning(
+                "Federation delivery for %s to %s is still failing after %s attempts; "
+                "keeping it queued: %s",
+                row.path,
+                row.instance_id,
+                row.attempts,
+                error,
+            )
+        row.attempts = MAX_ATTEMPTS
+        row.next_attempt_at = _now() + timedelta(seconds=MAX_DELAY_SECONDS)
         return
     delay = min(BASE_DELAY_SECONDS * (2 ** (row.attempts - 1)), MAX_DELAY_SECONDS)
     row.next_attempt_at = _now() + timedelta(seconds=delay)
 
 
-def flush_due(db: Session, now: datetime | None = None, limit: int = BATCH) -> None:
+def flush_due(
+    db: Session,
+    now: datetime | None = None,
+    limit: int = BATCH,
+    instance_id: str | None = None,
+) -> None:
     """Retry due deliveries, oldest first and in order per instance.
 
     A failure stops that instance's queue until its next attempt, so an older
@@ -138,11 +145,15 @@ def flush_due(db: Session, now: datetime | None = None, limit: int = BATCH) -> N
         return
     handled = 0
     try:
+        due_query = select(FederationOutbox.instance_id).where(
+            FederationOutbox.next_attempt_at <= now
+        )
+        if instance_id is not None:
+            due_query = due_query.where(FederationOutbox.instance_id == instance_id)
         instance_ids = db.scalars(
-            select(FederationOutbox.instance_id)
-            .where(FederationOutbox.next_attempt_at <= now)
-            .group_by(FederationOutbox.instance_id)
-            .order_by(FederationOutbox.instance_id)
+            due_query.group_by(FederationOutbox.instance_id).order_by(
+                FederationOutbox.instance_id
+            )
         ).all()
         for instance_id in instance_ids:
             if handled >= limit:
@@ -184,6 +195,17 @@ def flush_due(db: Session, now: datetime | None = None, limit: int = BATCH) -> N
                 handled += 1
     finally:
         _flush_lock.release()
+
+
+def flush_instance(instance_id: str) -> None:
+    """Immediately flush one peer's due queue after an owner requests a retry."""
+    try:
+        from apps.api.runtime import SessionLocal
+
+        with SessionLocal() as db:
+            flush_due(db, instance_id=instance_id)
+    except Exception as error:  # noqa: BLE001 - next scheduled tick will retry
+        logger.warning("Manual federation retry skipped for %s: %s", instance_id, error)
 
 
 def _interval_seconds() -> int:

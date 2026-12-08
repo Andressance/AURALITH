@@ -39,6 +39,7 @@ from apps.api.models import (
     normalize_utc,
 )
 from apps.api.routers.federation import signed_instance
+from apps.api.runtime import storage
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ class GrantPayload(BaseModel):
     )
     item_key: str | None = Field(default=None, min_length=3, max_length=255)
     kind: Literal["track", "album"] | None = None
+    download: bool = False
 
 
 def _grant_limit() -> int:
@@ -97,7 +99,8 @@ def _authorized_share(
     listener_key: str,
     *,
     silent: bool,
-) -> tuple[RemotePlaylistShare, Playlist]:
+    download: bool = False,
+) -> tuple[RemotePlaylistShare | None, Playlist]:
     """The share and playlist behind a request, or the right refusal.
 
     ``silent`` makes every refusal a plain 404 for the public stream endpoint,
@@ -105,6 +108,16 @@ def _authorized_share(
     being shared or the friendship ended.
     """
     deny_status = 404 if silent else 403
+    playlist = db.get(Playlist, playlist_id)
+    if playlist is None:
+        raise HTTPException(status_code=404, detail="Playlist no longer exists")
+    if playlist.visibility == "public":
+        if download and not playlist.allow_downloads:
+            raise HTTPException(
+                status_code=deny_status,
+                detail="The owner does not allow downloads for this playlist",
+            )
+        return None, playlist
     share = db.scalar(
         select(RemotePlaylistShare).where(
             RemotePlaylistShare.playlist_id == playlist_id,
@@ -119,9 +132,11 @@ def _authorized_share(
             status_code=deny_status,
             detail="The owner does not allow audio for this playlist",
         )
-    playlist = db.get(Playlist, share.playlist_id)
-    if playlist is None:
-        raise HTTPException(status_code=404, detail="Playlist no longer exists")
+    if download and not share.allow_downloads:
+        raise HTTPException(
+            status_code=deny_status,
+            detail="The owner does not allow downloads for this playlist",
+        )
     friend = db.scalar(
         select(RemoteFriendship).where(
             RemoteFriendship.user_id == playlist.user_id,
@@ -161,6 +176,7 @@ def _authorized_library(
     listener_key: str,
     *,
     silent: bool,
+    download: bool = False,
 ) -> User:
     """The library owner behind a request, or the right refusal.
 
@@ -186,6 +202,11 @@ def _authorized_library(
         raise HTTPException(
             status_code=deny_status,
             detail="The owner does not allow audio for this library",
+        )
+    if download and not share.allow_downloads:
+        raise HTTPException(
+            status_code=deny_status,
+            detail="The owner does not allow downloads for this library",
         )
     if not accepted_friend(db, owner.id, remote.instance_id, listener_key):
         raise HTTPException(
@@ -219,6 +240,7 @@ def _authorized_item(
     kind: str | None,
     *,
     silent: bool,
+    download: bool = False,
 ) -> RemoteItemShare:
     """The share behind a track/album request, or the right refusal."""
     share = db.scalar(
@@ -230,6 +252,11 @@ def _authorized_item(
     )
     if share is None or (kind is not None and share.kind != kind):
         raise HTTPException(status_code=404, detail="That item is not shared with you")
+    if download and not share.allow_downloads:
+        raise HTTPException(
+            status_code=404 if silent else 403,
+            detail="The owner does not allow downloads for this item",
+        )
     if not accepted_friend(db, share.user_id, remote.instance_id, listener_key):
         raise HTTPException(
             status_code=404 if silent else 403,
@@ -294,6 +321,7 @@ def grant_audio(
             payload.playlist_id,
             payload.listener_key,
             silent=False,
+            download=payload.download,
         )
         track = _track_in_playlist(db, playlist.id, payload.track_id)
         grant, token = wire.issue(
@@ -303,6 +331,7 @@ def grant_audio(
             listener_key=payload.listener_key,
             playlist_id=playlist.id,
             track_id=track.id,
+            download=payload.download,
         )
         resource = f"playlist {playlist.id}"
     elif payload.owner_key is not None:
@@ -312,6 +341,7 @@ def grant_audio(
             payload.owner_key,
             payload.listener_key,
             silent=False,
+            download=payload.download,
         )
         track = _library_track(db, owner, payload.track_id)
         grant, token = wire.issue(
@@ -321,6 +351,7 @@ def grant_audio(
             listener_key=payload.listener_key,
             library_owner_key=payload.owner_key,
             track_id=track.id,
+            download=payload.download,
         )
         resource = f"the library of account {owner.id}"
     else:
@@ -331,6 +362,7 @@ def grant_audio(
             payload.listener_key,
             payload.kind,
             silent=False,
+            download=payload.download,
         )
         track = _item_track(db, share, payload.track_id)
         grant, token = wire.issue(
@@ -340,6 +372,7 @@ def grant_audio(
             listener_key=payload.listener_key,
             item_share_id=share.id,
             track_id=track.id,
+            download=payload.download,
         )
         resource = f"shared {share.kind} {share.item_key}"
     base = identity.public_base_url(request).rstrip("/")
@@ -350,7 +383,7 @@ def grant_audio(
         payload.listener_key,
         remote.instance_id,
     )
-    return {
+    result = {
         "url": f"{base}{wire.STREAM_PREFIX}{token}",
         "expires_at": normalize_utc(grant.expires_at).isoformat(),
         # Measured from the grant that was just written, not from the env, so a
@@ -366,6 +399,29 @@ def grant_audio(
         ),
         "mime_type": track.mime_type,
     }
+    if payload.download:
+        try:
+            result.update(
+                {
+                    "size_bytes": storage.size(track.stored_path),
+                    "track": {
+                        "id": track.id,
+                        "title": track.title,
+                        "artist": track.artist,
+                        "album": track.album,
+                        "year": track.year,
+                        "genre": track.genre,
+                        "duration": track.duration,
+                        "isrc": track.isrc,
+                    },
+                }
+            )
+        except Exception as error:
+            logger.warning("Unable to inspect audio for download: %s", error)
+            raise HTTPException(
+                status_code=503, detail="Audio temporarily unavailable"
+            ) from error
+    return result
 
 
 @router.get(wire.STREAM_PREFIX + "{token}")
@@ -401,6 +457,10 @@ def stream_audio(
                 raise HTTPException(
                     status_code=404, detail="That item is not shared with you"
                 )
+            if grant.download and not share.allow_downloads:
+                raise HTTPException(
+                    status_code=404, detail="That item is not shared with you"
+                )
             track = _item_track(db, share, grant.track_id)
         elif grant.library_owner_key:
             owner = _authorized_library(
@@ -409,6 +469,7 @@ def stream_audio(
                 grant.library_owner_key,
                 grant.listener_key,
                 silent=True,
+                download=grant.download,
             )
             track = _library_track(db, owner, grant.track_id)
         else:
@@ -418,6 +479,7 @@ def stream_audio(
                 grant.playlist_id,
                 grant.listener_key,
                 silent=True,
+                download=grant.download,
             )
             track = _track_in_playlist(db, grant.playlist_id, grant.track_id)
     except HTTPException:

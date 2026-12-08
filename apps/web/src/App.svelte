@@ -1,7 +1,7 @@
 <script>
   import { tick } from "svelte";
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
-  import { artistKeyForName, artistName, buildArtistIndex, searchLibrary } from "./lib/library.js";
+  import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -9,6 +9,7 @@
   import JamPage from "./components/JamPage.svelte";
   import LoginView from "./components/LoginView.svelte";
   import NowPlayingView from "./components/NowPlayingView.svelte";
+  import OfflineDownloadsPage from "./components/OfflineDownloadsPage.svelte";
   import PlayerBar from "./components/PlayerBar.svelte";
   import PlaylistPicker from "./components/PlaylistPicker.svelte";
   import PlaylistsPage from "./components/PlaylistsPage.svelte";
@@ -37,6 +38,15 @@
   let jamJoinCode = "";
   let jamState = null;
   let jamSocket = null;
+  let remoteJamId = null;
+  let remoteJamPlaylistId = null;
+  let remoteJamPlaylistTracks = [];
+  let remoteJams = [];
+  let remoteJamPoller = null;
+  let remoteJamPolling = false;
+  let jamInvitePlaylistId = "";
+  let jamInviteFriendKey = "";
+  let jamInviteStatus = "";
   let jamError = "";
   let jamSearch = "";
   let devices = [];
@@ -61,6 +71,7 @@
     } catch {
       return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
+
   })();
   let playlistShares = [];
   let shareError = "";
@@ -78,6 +89,13 @@
   let savedVolume = Number(localStorage.getItem("auralith_volume") ?? 0.8);
   let volume = !Number.isNaN(savedVolume) && savedVolume >= 0 && savedVolume <= 1 ? savedVolume : 0.8;
   let searchQuery = "";
+  let remoteSearchMatches = [];
+  let remoteSearchInstances = [];
+  let remoteSearchSkipped = 0;
+  let remoteSearchBusy = false;
+  let remoteSearchStatus = "";
+  let remoteSearchTimer;
+  let remoteSearchRequestId = 0;
   let visibleTracks = [];
   let selectedPlaylistId = null;
   let selectedPlaylist = null;
@@ -85,6 +103,9 @@
   let profile = null;
   let profileName = "";
   let profileUsername = "";
+  let genreLookupEnabled = localStorage.getItem("auralith_musicbrainz_lookup") === "true";
+  let genreLookupBusyTrackId = null;
+  let genreLookupStatus = "";
   let selectedTrackIds = [];
   let showPlaylistPicker = false;
   let dragOverPlaylistId = null;
@@ -95,6 +116,12 @@
   let pulling = false;
   let refreshing = false;
   let playbackQueue = [];
+  $: currentQueueIndex = playbackQueue.findIndex(
+    (track) => track.id === currentTrack?.id
+  );
+  $: queueLength = currentQueueIndex >= 0
+    ? playbackQueue.length - currentQueueIndex - 1
+    : playbackQueue.length;
   let shuffleMode = false;
   let loopMode = "off";
   let showQueuePanel = false;
@@ -121,6 +148,51 @@
   $: searchResults = searchQuery.trim()
     ? searchLibrary(tracks, searchQuery, artistIndex)
     : { artists: [], albums: [], tracks: [] };
+  $: federatedTrackGroups = groupFederatedTracks(searchResults.tracks, remoteSearchMatches);
+
+  function clearRemoteSearch() {
+    clearTimeout(remoteSearchTimer);
+    remoteSearchRequestId += 1;
+    remoteSearchMatches = [];
+    remoteSearchInstances = [];
+    remoteSearchSkipped = 0;
+    remoteSearchBusy = false;
+    remoteSearchStatus = "";
+  }
+
+  function scheduleRemoteSearch(event) {
+    if (event?.currentTarget) searchQuery = event.currentTarget.value;
+    clearTimeout(remoteSearchTimer);
+    const query = searchQuery.trim();
+    const requestId = ++remoteSearchRequestId;
+    if (query.length < 2) {
+      remoteSearchMatches = [];
+      remoteSearchInstances = [];
+      remoteSearchSkipped = 0;
+      remoteSearchBusy = false;
+      remoteSearchStatus = "";
+      return;
+    }
+    remoteSearchBusy = true;
+    remoteSearchStatus = "";
+    remoteSearchTimer = setTimeout(async () => {
+      try {
+        const result = await api(`/api/remote-search?query=${encodeURIComponent(query)}`);
+        if (requestId !== remoteSearchRequestId || query !== searchQuery.trim()) return;
+        remoteSearchMatches = result.matches || [];
+        remoteSearchInstances = result.instances || [];
+        remoteSearchSkipped = result.skipped_instances || 0;
+      } catch (cause) {
+        if (requestId === remoteSearchRequestId) {
+          remoteSearchMatches = [];
+          remoteSearchInstances = [];
+          remoteSearchStatus = apiErrorMessage(cause);
+        }
+      } finally {
+        if (requestId === remoteSearchRequestId) remoteSearchBusy = false;
+      }
+    }, 450);
+  }
 
   function viewFromPath() {
     const path = window.location.pathname;
@@ -130,6 +202,7 @@
     if (path.startsWith("/wrapped")) return "wrapped";
     if (path.startsWith("/stats")) return "stats";
     if (path.startsWith("/jam")) return "jam";
+    if (path.startsWith("/offline")) return "offline";
     return "library";
   }
 
@@ -186,6 +259,7 @@
   let friendsStatus = "";
   let friendUsername = "";
   let libraryShares = [];
+  $: jamRemoteFriends = friends?.remote?.friends?.map((entry) => entry.user) || [];
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -199,6 +273,7 @@
     }
     if (view === "wrapped") loadWrapped(wrappedYear);
     if (view === "stats") loadStats(statsPeriod);
+    if (view === "jam") loadRemoteJams();
   }
 
   window.addEventListener("popstate", () => {
@@ -320,8 +395,11 @@
       loadPlaylists(),
       loadFavorites(),
       loadRemotePlaylists(),
+      loadPublicPlaylistInstances(),
       loadRemoteLibraries(),
-      loadRemoteItems()
+      loadRemoteItems(),
+      loadOfflineDownloads(),
+      loadRemoteJams(),
     ]);
     if (profile.role === "owner") {
       await loadOwnerUsers();
@@ -375,6 +453,46 @@
     } catch {
       // An instance without the federation tables hides the section.
       federationSettings = null;
+    }
+  }
+
+  async function loadFederationOutbox(offset = 0) {
+    const page = await api(`/api/federation/outbox?offset=${offset}&limit=10`);
+    if (federationSettings) {
+      federationSettings = {
+        ...federationSettings,
+        outbox: { ...federationSettings.outbox, ...page }
+      };
+    }
+  }
+
+  async function changeFederationOutboxPage(offset) {
+    if (federationBusy) return;
+    federationBusy = true;
+    try {
+      await loadFederationOutbox(offset);
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
+
+  async function retryFederationDelivery(deliveryId) {
+    if (federationBusy || !deliveryId) return;
+    federationBusy = true;
+    federationStatus = "";
+    try {
+      const result = await api(
+        `/api/federation/outbox/${encodeURIComponent(deliveryId)}/retry`,
+        { method: "POST" }
+      );
+      federationStatus = `Reintento iniciado: ${result.scheduled} entrega(s) de esa instancia.`;
+      await loadFederationOutbox(federationSettings?.outbox?.offset || 0);
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
     }
   }
 
@@ -460,6 +578,45 @@
 
   const acceptFederationRequest = (id) => answerFederationRequest(id, true);
   const rejectFederationRequest = (id) => answerFederationRequest(id, false);
+
+  async function blockFederationInstance(instanceId) {
+    if (
+      federationBusy ||
+      !instanceId ||
+      !window.confirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.")
+    ) return;
+    federationBusy = true;
+    federationStatus = "";
+    federationSecret = "";
+    try {
+      await api(`/api/federation/instances/${encodeURIComponent(instanceId)}/block`, {
+        method: "POST"
+      });
+      federationSettings = await api("/api/federation");
+      federationStatus = "Instancia bloqueada y sus datos federados eliminados.";
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
+
+  async function unblockFederationInstance(instanceId) {
+    if (federationBusy || !instanceId) return;
+    federationBusy = true;
+    federationStatus = "";
+    try {
+      await api(`/api/federation/blocked/${encodeURIComponent(instanceId)}`, {
+        method: "DELETE"
+      });
+      federationSettings = await api("/api/federation");
+      federationStatus = "Instancia desbloqueada; podrá volver a solicitar emparejamiento.";
+    } catch (cause) {
+      federationStatus = cause.message;
+    } finally {
+      federationBusy = false;
+    }
+  }
 
   async function removeFederationInstance(instanceId) {
     if (federationBusy || !instanceId) return;
@@ -690,9 +847,57 @@
     visibleTracks = tracks;
   }
 
+  function setGenreLookupEnabled(enabled) {
+    genreLookupEnabled = Boolean(enabled);
+    localStorage.setItem("auralith_musicbrainz_lookup", String(genreLookupEnabled));
+  }
+
+  function applyTrackUpdate(updatedTrack) {
+    if (!updatedTrack) return;
+    const replaceTrack = (items) =>
+      items.map((item) => item.id === updatedTrack.id ? updatedTrack : item);
+    tracks = replaceTrack(tracks);
+    visibleTracks = replaceTrack(visibleTracks);
+    favorites = replaceTrack(favorites);
+    if (currentTrack?.id === updatedTrack.id) currentTrack = updatedTrack;
+    if (selectedPlaylist?.tracks) {
+      selectedPlaylist = { ...selectedPlaylist, tracks: replaceTrack(selectedPlaylist.tracks) };
+    }
+  }
+
+  async function enrichTrackGenre(track) {
+    if (!track?.id || genreLookupBusyTrackId !== null) return false;
+    genreLookupBusyTrackId = track.id;
+    genreLookupStatus = "";
+    try {
+      const result = await api(`/api/tracks/${track.id}/enrich-genre`, { method: "POST" });
+      applyTrackUpdate(result.track);
+      genreLookupStatus = result.found
+        ? `Género completado para ${text(result.track.title, "la canción")}: ${result.track.genre}.`
+        : `MusicBrainz no encontró un género para ${text(track.title, "la canción")}.`;
+      return Boolean(result.found);
+    } catch (cause) {
+      genreLookupStatus = `No se pudo completar el género: ${apiErrorMessage(cause)}`;
+      return false;
+    } finally {
+      genreLookupBusyTrackId = null;
+    }
+  }
+
   let remotePlaylists = [];
   let remotePlaylistDetail = null;
   let remotePlaylistsStatus = "";
+  let publicPlaylistInstances = [];
+  let publicPlaylistInstanceId = "";
+  let publicPlaylists = [];
+  let publicPlaylistsTotal = 0;
+  let publicPlaylistsStatus = "";
+  let publicPlaylistsBusy = false;
+  let offlineDownloads = [];
+  let offlineUsedBytes = 0;
+  let offlineQuotaBytes = 0;
+  let offlineMaxFileBytes = 0;
+  let offlineStatus = "";
 
   async function loadPlaylists() {
     playlists = await api("/api/playlists");
@@ -704,6 +909,186 @@
       if (!keepStatus) remotePlaylistsStatus = "";
     } catch (cause) {
       remotePlaylists = [];
+      remotePlaylistsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function loadOfflineDownloads({ keepStatus = false } = {}) {
+    try {
+      const result = await api("/api/offline-downloads");
+      offlineDownloads = result.downloads || [];
+      offlineUsedBytes = result.used_bytes || 0;
+      offlineQuotaBytes = result.quota_bytes || 0;
+      offlineMaxFileBytes = result.max_file_bytes || 0;
+      if (!keepStatus) offlineStatus = "";
+      return true;
+    } catch (cause) {
+      offlineDownloads = [];
+      offlineStatus = apiErrorMessage(cause);
+      return false;
+    }
+  }
+
+  async function loadRemoteJams() {
+    try {
+      remoteJams = await api("/api/remote-jams");
+    } catch (cause) {
+      remoteJams = [];
+      if (activeView === "jam") jamError = apiErrorMessage(cause);
+    }
+  }
+
+  async function downloadRemoteTrack(playlist, track) {
+    if (!playlist?.can_download) {
+      offlineStatus = "El dueño no permite descargar esta playlist.";
+      return;
+    }
+    offlineStatus = "";
+    try {
+      await api(
+        `/api/remote-playlists/${playlist.id}/tracks/${track.id}/download`,
+        { method: "POST" }
+      );
+      const refreshed = await loadOfflineDownloads({ keepStatus: true });
+      if (!refreshed) return;
+      offlineStatus = `“${track.title}” ya está disponible en Descargas offline.`;
+    } catch (cause) {
+      offlineStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function playOfflineDownload(download) {
+    const track = { ...download, offline: true };
+    playbackQueue = [track];
+    await play(track);
+  }
+
+  async function deleteOfflineDownload(download) {
+    offlineStatus = "";
+    try {
+      await api(`/api/offline-downloads/${download.download_id}`, {
+        method: "DELETE",
+      });
+      const refreshed = await loadOfflineDownloads({ keepStatus: true });
+      if (!refreshed) return;
+      offlineStatus = `Se borró “${download.title}”.`;
+    } catch (cause) {
+      offlineStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function loadPublicPlaylistInstances() {
+    try {
+      publicPlaylistInstances = await api("/api/remote-playlists/public/instances");
+      if (!publicPlaylistInstances.some(
+        (instance) => instance.instance_id === publicPlaylistInstanceId
+      )) {
+        publicPlaylistInstanceId = publicPlaylistInstances[0]?.instance_id || "";
+      }
+      if (publicPlaylistInstanceId) {
+        await loadPublicPlaylists(publicPlaylistInstanceId);
+      } else {
+        publicPlaylists = [];
+        publicPlaylistsTotal = 0;
+        publicPlaylistsStatus = "";
+      }
+    } catch (cause) {
+      publicPlaylistInstances = [];
+      publicPlaylists = [];
+      publicPlaylistsTotal = 0;
+      publicPlaylistsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function loadPublicPlaylists(
+    instanceId = publicPlaylistInstanceId,
+    offset = 0,
+    append = false
+  ) {
+    if (!instanceId) {
+      publicPlaylists = [];
+      publicPlaylistsTotal = 0;
+      return;
+    }
+    publicPlaylistsBusy = true;
+    publicPlaylistsStatus = "";
+    try {
+      const query = new URLSearchParams({ instance_id: instanceId, offset: String(offset) });
+      const result = await api(`/api/remote-playlists/public?${query}`);
+      publicPlaylistsTotal = result.total || 0;
+      publicPlaylists = append
+        ? [...publicPlaylists, ...(result.playlists || [])]
+        : result.playlists || [];
+    } catch (cause) {
+      publicPlaylists = [];
+      publicPlaylistsTotal = 0;
+      publicPlaylistsStatus = apiErrorMessage(cause);
+    } finally {
+      publicPlaylistsBusy = false;
+    }
+  }
+
+  async function loadMorePublicPlaylists() {
+    await loadPublicPlaylists(
+      publicPlaylistInstanceId,
+      publicPlaylists.length,
+      true
+    );
+  }
+
+  async function addPublicPlaylist(instanceId, playlist) {
+    publicPlaylistsStatus = "";
+    try {
+      await api("/api/remote-playlists/public", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instance_id: instanceId,
+          playlist_id: playlist.playlist_id,
+        }),
+      });
+      await Promise.all([
+        loadRemotePlaylists(),
+        loadPublicPlaylists(instanceId),
+      ]);
+    } catch (cause) {
+      publicPlaylistsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function setPlaylistVisibility(playlist) {
+    const visibility = playlist.visibility === "public" ? "private" : "public";
+    try {
+      await api(`/api/playlists/${playlist.id}/visibility`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ visibility }),
+      });
+      await loadPlaylists();
+      if (selectedPlaylist?.id === playlist.id) {
+        selectedPlaylist = { ...selectedPlaylist, visibility };
+      }
+    } catch (cause) {
+      remotePlaylistsStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function setPlaylistDownloads(playlist) {
+    const allowDownloads = !playlist.allow_downloads;
+    try {
+      await api(`/api/playlists/${playlist.id}/visibility`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow_downloads: allowDownloads }),
+      });
+      await loadPlaylists();
+      if (selectedPlaylist?.id === playlist.id) {
+        selectedPlaylist = {
+          ...selectedPlaylist,
+          allow_downloads: allowDownloads,
+        };
+      }
+    } catch (cause) {
       remotePlaylistsStatus = apiErrorMessage(cause);
     }
   }
@@ -743,6 +1128,17 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ handle }),
     });
+  }
+
+  async function toggleRemotePlaylistDownloads(playlist, shareId, allowDownloads) {
+    return api(
+      `/api/playlists/${playlist.id}/remote-shares/${shareId}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allow_downloads: allowDownloads }),
+      }
+    );
   }
 
   async function revokeRemotePlaylistShare(playlist, shareId) {
@@ -923,6 +1319,9 @@
 
   async function loadFavorites() {
     favorites = await api("/api/favorites");
+    if (selectedPlaylist?.automatic) {
+      selectedPlaylist = { ...selectedPlaylist, tracks: favorites };
+    }
   }
 
   async function upload(event) {
@@ -967,9 +1366,30 @@
         if (selectedPlaylistId && uploadedTrack.id) {
           await api(`/api/playlists/${selectedPlaylistId}/tracks/${uploadedTrack.id}`, { method: "POST" });
         }
+        let genreDetail = "";
+        if (genreLookupEnabled && uploadedTrack.id && !uploadedTrack.genre) {
+          uploadQueue = uploadQueue.map((item, itemIndex) =>
+            itemIndex === index
+              ? { ...item, detail: "Subida completada; buscando género..." }
+              : item
+          );
+          try {
+            const result = await api(`/api/tracks/${uploadedTrack.id}/enrich-genre`, { method: "POST" });
+            genreDetail = result.found
+              ? ` · Género: ${result.track.genre}`
+              : " · Sin género en MusicBrainz";
+          } catch (cause) {
+            genreDetail = " · No se pudo consultar el género";
+            error = `La canción se subió, pero no se pudo consultar MusicBrainz: ${apiErrorMessage(cause)}`;
+          }
+        }
         uploadQueue = uploadQueue.map((item, itemIndex) =>
           itemIndex === index
-            ? { ...item, status: "done", detail: uploadedTrack.duplicate ? "Ya estaba en la biblioteca" : "Subida completada" }
+            ? {
+                ...item,
+                status: "done",
+                detail: `${uploadedTrack.duplicate ? "Ya estaba en la biblioteca" : "Subida completada"}${genreDetail}`
+              }
             : item
         );
       } catch (cause) {
@@ -1064,17 +1484,54 @@
   async function favorite(track) {
     await api(`/api/favorites/${track.id}`, { method: "POST" });
     await loadFavorites();
+    return true;
   }
 
   async function unfavorite(track) {
     await api(`/api/favorites/${track.id}`, { method: "DELETE" });
     await loadFavorites();
+    return true;
+  }
+
+  async function toggleFavorite(track) {
+    if (!track || track.remote || track.offline) return false;
+    try {
+      const isFavorite = favorites.some((item) => item.id === track.id);
+      return await (isFavorite ? unfavorite(track) : favorite(track));
+    } catch (cause) {
+      error = cause.message;
+      return false;
+    }
+  }
+
+  function openFavorites() {
+    navigateView("library");
+    searchQuery = "";
+    clearRemoteSearch();
+    selectedPlaylistId = null;
+    selectedPlaylist = {
+      id: "automatic-favorites",
+      name: "Canciones que me gustan",
+      role: "owner",
+      visibility: "private",
+      automatic: true,
+      tracks: favorites
+    };
+  }
+
+  async function playFavorites() {
+    openFavorites();
+    if (favorites.length) {
+      playbackQueue = favorites;
+      play(favorites[0]);
+    }
   }
 
   async function selectPlaylist(playlist) {
     navigateView("library");
     // Opening a playlist leaves the search behind, so the results cannot hide it.
     searchQuery = "";
+    clearRemoteSearch();
     selectedPlaylistId = playlist.id;
     if (!selectedPlaylist || selectedPlaylist.id !== playlist.id) {
       selectedPlaylist = {
@@ -1128,13 +1585,52 @@
         remote: {
           playlist_id: playlist.id,
           track_id: track.id,
-          playlist_name: playlist.name
+          playlist_name: playlist.name,
+          instance_id: playlist.instance?.id
         }
       };
       playbackQueue = [remoteTrack];
       await play(remoteTrack);
     } catch (cause) {
       error = cause.message;
+    }
+  }
+
+  async function playRemoteSearchMatch(source) {
+    if (jamCode) {
+      error = "No puedes reproducir audio remoto dentro de una jam.";
+      return;
+    }
+    if (!source?.can_stream) {
+      error = "Esa instancia no admite reproducción de audio remoto.";
+      return;
+    }
+    error = "";
+    try {
+      const grant = await api(
+        `/api/remote-playlists/public/${encodeURIComponent(source.instance_id)}/${source.playlist_id}/tracks/${source.track.id}/stream-url`,
+        { method: "POST" }
+      );
+      const remoteTrack = {
+        id: `remote-public:${source.instance_id}:${source.playlist_id}:${source.track.id}`,
+        title: source.track.title,
+        artist: source.track.artist,
+        album: source.track.album,
+        duration: source.track.duration,
+        cover_url: null,
+        stream_url: grant.stream_url,
+        remote: {
+          public_instance_id: source.instance_id,
+          public_playlist_id: source.playlist_id,
+          track_id: source.track.id,
+          playlist_name: source.playlist_name,
+          instance_name: source.instance_name
+        }
+      };
+      playbackQueue = [remoteTrack];
+      await play(remoteTrack);
+    } catch (cause) {
+      error = apiErrorMessage(cause);
     }
   }
 
@@ -1213,7 +1709,9 @@
   async function refreshRemoteStream(track) {
     if (!track?.remote) return false;
     const resumeAt = Number(audio?.currentTime) || 0;
-    const endpoint = track.remote.playlist_id
+    const endpoint = track.remote.public_instance_id
+      ? `/api/remote-playlists/public/${encodeURIComponent(track.remote.public_instance_id)}/${track.remote.public_playlist_id}/tracks/${track.remote.track_id}/stream-url`
+      : track.remote.playlist_id
       ? `/api/remote-playlists/${track.remote.playlist_id}/tracks/${track.remote.track_id}/stream-url`
       : track.remote.library_id
         ? `/api/remote-library/${track.remote.library_id}/tracks/${track.remote.track_id}/stream-url`
@@ -1355,6 +1853,7 @@
   }
 
   async function removeFromPlaylist(track) {
+    if (selectedPlaylist?.automatic) return unfavorite(track);
     await api(`/api/playlists/${selectedPlaylistId}/tracks/${track.id}`, { method: "DELETE" });
     selectedPlaylist = await api(`/api/playlists/${selectedPlaylistId}`);
   }
@@ -1373,6 +1872,7 @@
       new Promise((resolve) => setTimeout(resolve, 2000))
     ]);
     await api("/api/auth/logout", { method: "POST" });
+    leaveJamLocal();
     clearTimeout(devicesRetry);
     if (devicesSocket) {
       devicesSocket.onclose = null;
@@ -1555,6 +2055,11 @@
   function connectJamSocket() {
     closeJamSocket();
     if (!jamCode) return;
+    if (remoteJamId) {
+      refreshRemoteJam();
+      remoteJamPoller = setInterval(refreshRemoteJam, 1800);
+      return;
+    }
     const base = API_BASE || window.location.origin;
     const socket = new WebSocket(`${base.replace(/^http/, "ws")}/ws/jam/${jamCode}`);
     jamSocket = socket;
@@ -1583,20 +2088,48 @@
   }
 
   function closeJamSocket() {
-    if (!jamSocket) return;
-    jamSocket.onclose = null;
-    jamSocket.close();
-    jamSocket = null;
+    if (jamSocket) {
+      jamSocket.onclose = null;
+      jamSocket.close();
+      jamSocket = null;
+    }
+    if (remoteJamPoller) {
+      clearInterval(remoteJamPoller);
+      remoteJamPoller = null;
+    }
   }
 
   function leaveJamLocal() {
     closeJamSocket();
     localStorage.removeItem("auralith_jam");
+    localStorage.removeItem("auralith_remote_jam");
     jamCode = "";
     jamState = null;
+    remoteJamId = null;
+    remoteJamPlaylistId = null;
+    remoteJamPlaylistTracks = [];
   }
 
   async function resumeJam() {
+    const storedRemoteId = Number(localStorage.getItem("auralith_remote_jam"));
+    if (Number.isInteger(storedRemoteId) && storedRemoteId > 0) {
+      try {
+        const result = await api(`/api/remote-jams/${storedRemoteId}/state`);
+        const invite = remoteJams.find((item) => item.id === storedRemoteId);
+        remoteJamId = storedRemoteId;
+        remoteJamPlaylistId = invite?.playlist_id || result.state?.playlist_id;
+        if (remoteJamPlaylistId) {
+          const playlist = await api(`/api/remote-playlists/${remoteJamPlaylistId}`);
+          remoteJamPlaylistTracks = playlist.tracks || [];
+        }
+        jamCode = result.state?.code || invite?.code || "";
+        jamState = result.state;
+        connectJamSocket();
+      } catch {
+        leaveJamLocal();
+      }
+      return;
+    }
     const stored = localStorage.getItem("auralith_jam");
     if (!stored) return;
     try {
@@ -1613,9 +2146,123 @@
     }
   }
 
-  function leaveJam() {
+  async function leaveJam() {
+    if (remoteJamId) {
+      try {
+        await api(`/api/remote-jams/${remoteJamId}/leave`, { method: "POST" });
+      } catch (cause) {
+        jamError = apiErrorMessage(cause);
+      }
+      await loadRemoteJams();
+    }
     leaveJamLocal();
     if (audio) audio.pause();
+  }
+
+  async function refreshRemoteJam() {
+    if (!remoteJamId || remoteJamPolling) return;
+    remoteJamPolling = true;
+    try {
+      const result = await api(`/api/remote-jams/${remoteJamId}/state`);
+      const state = result.state;
+      const remotePlaylist = remotePlaylists.find(
+        (playlist) => playlist.id === remoteJamPlaylistId
+      );
+      if (state.current_track) {
+        const sourceTrackId = state.current_track.id;
+        const existing = currentTrack?.remote?.remote_jam_id === remoteJamId
+          && currentTrack.remote.source_track_id === sourceTrackId
+          ? currentTrack
+          : null;
+        if (existing) {
+          state.current_track = {
+            ...state.current_track,
+            id: existing.id,
+            stream_url: existing.stream_url,
+            cover_url: existing.cover_url,
+            remote: existing.remote
+          };
+        } else {
+          const grant = await api(
+            `/api/remote-playlists/${remoteJamPlaylistId}/tracks/${sourceTrackId}/stream-url`,
+            { method: "POST" }
+          );
+          state.current_track = {
+            ...state.current_track,
+            id: `remote-jam:${remoteJamId}:${sourceTrackId}`,
+            stream_url: grant.stream_url,
+            cover_url: null,
+            remote: {
+              remote_jam_id: remoteJamId,
+              playlist_id: remoteJamPlaylistId,
+              source_track_id: sourceTrackId,
+              playlist_name: remotePlaylist?.name || state.playlist_name
+            }
+          };
+        }
+      }
+      jamCode = state.code;
+      jamState = state;
+      jamError = "";
+      await applyJamPlayback(state);
+    } catch (cause) {
+      jamError = apiErrorMessage(cause);
+      const message = String(cause.message || "").toLowerCase();
+      if (["ended", "revoked", "not found", "no longer", "not paired"].some((part) => message.includes(part))) {
+        leaveJamLocal();
+        if (audio) audio.pause();
+        await loadRemoteJams();
+      }
+    } finally {
+      remoteJamPolling = false;
+    }
+  }
+
+  async function joinRemoteJam(invite) {
+    jamError = "";
+    try {
+      const result = await api(`/api/remote-jams/${invite.id}/join`, { method: "POST" });
+      remoteJamId = invite.id;
+      remoteJamPlaylistId = result.playlist_id;
+      const playlist = await api(`/api/remote-playlists/${result.playlist_id}`);
+      remoteJamPlaylistTracks = playlist.tracks || [];
+      jamCode = result.state.code;
+      jamState = result.state;
+      localStorage.removeItem("auralith_jam");
+      localStorage.setItem("auralith_remote_jam", String(invite.id));
+      connectJamSocket();
+      await refreshRemoteJam();
+      await loadRemoteJams();
+    } catch (cause) {
+      jamError = apiErrorMessage(cause);
+      await loadRemoteJams();
+      leaveJamLocal();
+    }
+  }
+
+  async function inviteRemoteJam() {
+    if (!jamCode || !jamInvitePlaylistId || !jamInviteFriendKey) return;
+    jamInviteStatus = "";
+    try {
+      const [instanceId, remoteKey] = jamInviteFriendKey.split("|");
+      const friend = jamRemoteFriends.find(
+        (item) => item.instance_id === instanceId && item.key === remoteKey
+      );
+      if (!friend) throw new Error("Elige un amigo remoto válido.");
+      await api(`/api/jams/${jamCode}/federate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instance_id: instanceId,
+          remote_key: remoteKey,
+          playlist_id: Number(jamInvitePlaylistId)
+        })
+      });
+      jamInviteStatus = `Invitación enviada a ${friend.display_name || friend.username}.`;
+      jamInviteFriendKey = "";
+    } catch (cause) {
+      jamInviteStatus = apiErrorMessage(cause);
+    }
   }
 
   async function applyJamPlayback(state) {
@@ -1674,10 +2321,17 @@
   async function jamControl(action, extra = {}) {
     if (!jamCode) return;
     try {
-      await api(`/api/jams/${jamCode}/control`, {
+      const payload = { action, ...extra };
+      if (remoteJamId && payload.expected_track_id && currentTrack?.remote?.remote_jam_id) {
+        payload.expected_track_id = currentTrack.remote.source_track_id;
+      }
+      const path = remoteJamId
+        ? `/api/remote-jams/${remoteJamId}/control`
+        : `/api/jams/${jamCode}/control`;
+      await api(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, ...extra })
+        body: JSON.stringify(payload)
       });
     } catch (cause) {
       jamError = cause.message;
@@ -1685,26 +2339,41 @@
   }
 
   async function jamQueueTrack(track, front = false) {
-    if (!jamCode) return;
+    if (!jamCode) return false;
     try {
-      await api(`/api/jams/${jamCode}/queue`, {
+      const path = remoteJamId
+        ? `/api/remote-jams/${remoteJamId}/control`
+        : `/api/jams/${jamCode}/queue`;
+      await api(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ track_id: track.id, front })
+        body: JSON.stringify(remoteJamId
+          ? { action: "queue", track_id: track.id, front }
+          : { track_id: track.id, front })
       });
+      return true;
     } catch (cause) {
       jamError = cause.message;
+      return false;
     }
   }
 
   async function jamMoveQueueItem(item, direction) {
     if (!jamCode) return;
     try {
-      await api(`/api/jams/${jamCode}/queue/${item.id}/move`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ direction })
-      });
+      if (remoteJamId) {
+        await api(`/api/remote-jams/${remoteJamId}/control`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "move", item_id: item.id, direction })
+        });
+      } else {
+        await api(`/api/jams/${jamCode}/queue/${item.id}/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ direction })
+        });
+      }
     } catch (cause) {
       jamError = cause.message;
     }
@@ -1713,7 +2382,15 @@
   async function jamRemoveQueueItem(item) {
     if (!jamCode) return;
     try {
-      await api(`/api/jams/${jamCode}/queue/${item.id}`, { method: "DELETE" });
+      if (remoteJamId) {
+        await api(`/api/remote-jams/${remoteJamId}/control`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "remove", item_id: item.id })
+        });
+      } else {
+        await api(`/api/jams/${jamCode}/queue/${item.id}`, { method: "DELETE" });
+      }
     } catch (cause) {
       jamError = cause.message;
     }
@@ -1721,6 +2398,10 @@
 
   async function endJam() {
     if (!jamCode) return;
+    if (remoteJamId) {
+      await leaveJam();
+      return;
+    }
     try {
       await api(`/api/jams/${jamCode}/end`, { method: "POST" });
     } catch (cause) {
@@ -1827,11 +2508,7 @@
     }
     if (currentTrack?.id !== track.id) flushListening();
     if (!playbackQueue.some((item) => item.id === track.id)) {
-      playbackQueue = selectedPlaylist?.tracks?.length
-        ? selectedPlaylist.tracks
-        : visibleTracks.length
-          ? visibleTracks
-          : tracks;
+      playbackQueue = [track];
     }
     if (currentTrack?.id === track.id && audio) {
       if (audio.paused) {
@@ -1906,6 +2583,15 @@
       jamControl("play", { track_id: track.id, position: 0 });
       return;
     }
+    if (
+      activeView === "library" &&
+      !searchQuery.trim() &&
+      selectedPlaylist?.tracks?.some((item) => item.id === track.id)
+    ) {
+      playbackQueue = selectedPlaylist.tracks;
+    } else if (!playbackQueue.some((item) => item.id === track.id)) {
+      playbackQueue = [track];
+    }
     play(track);
   }
 
@@ -1930,20 +2616,43 @@
 
   function enqueueTrack(track, front = false) {
     if (jamCode) {
-      jamQueueTrack(track, front);
-      return;
+      return jamQueueTrack(track, front);
     }
-    if (!front && playbackQueue.some((item) => item.id === track.id)) return;
+    if (!front && playbackQueue.some((item) => item.id === track.id)) return false;
     const others = playbackQueue.filter((item) => item.id !== track.id);
     const currentIndex = others.findIndex((item) => item.id === currentTrack?.id);
     if (front && currentIndex >= 0) others.splice(currentIndex + 1, 0, track);
     else others.push(track);
     playbackQueue = others;
     if (!currentTrack) play(track);
+    return true;
   }
 
   function removeQueuedTrack(trackId) {
     playbackQueue = playbackQueue.filter((track) => track.id !== trackId);
+  }
+
+  function moveQueuedTrack(trackId, direction) {
+    const index = playbackQueue.findIndex((track) => track.id === trackId);
+    const firstUpcomingIndex = currentQueueIndex >= 0
+      ? currentQueueIndex + 1
+      : 0;
+    const destination = index + direction;
+    if (
+      index < firstUpcomingIndex ||
+      destination < firstUpcomingIndex ||
+      destination >= playbackQueue.length
+    ) {
+      return;
+    }
+    const nextQueue = [...playbackQueue];
+    const [track] = nextQueue.splice(index, 1);
+    nextQueue.splice(destination, 0, track);
+    playbackQueue = nextQueue;
+  }
+
+  function clearPlaybackQueue() {
+    playbackQueue = currentTrack ? [currentTrack] : [];
   }
 
   function cycleLoopMode() {
@@ -1954,7 +2663,11 @@
     flushListening();
     if (jamCode) {
       // Every member's player reports the end; the server advances only once.
-      jamControl("next", { expected_track_id: currentTrack?.id });
+      jamControl("next", {
+        expected_track_id: currentTrack?.remote?.remote_jam_id
+          ? currentTrack.remote.source_track_id
+          : currentTrack?.id
+      });
       return;
     }
     if (loopMode === "one") {
@@ -2211,6 +2924,7 @@
   function goHome() {
     navigateView("library");
     searchQuery = "";
+    clearRemoteSearch();
     selectedPlaylistId = null;
     selectedPlaylist = null;
     visibleTracks = tracks;
@@ -2250,7 +2964,7 @@
   function recordPlay(track) {
     // Remote tracks belong to another instance: they must not enter the local
     // play counts, favorites or listening history.
-    if (!track?.id || track.remote) return;
+    if (!track?.id || track.remote || track.offline) return;
     playCounts = { ...playCounts, [track.id]: (playCounts[track.id] || 0) + 1 };
     try {
       localStorage.setItem("auralith_play_counts", JSON.stringify(playCounts));
@@ -2259,16 +2973,15 @@
 
   async function toggleCurrentFavorite() {
     if (!currentTrack) return;
+    if (currentTrack.offline) {
+      error = "Las copias offline no se guardan en favoritos.";
+      return;
+    }
     if (currentTrack.remote) {
       error = "Las pistas de otras instancias no se guardan en favoritos.";
       return;
     }
-    const isFavorite = favorites.some((item) => item.id === currentTrack.id);
-    try {
-      await (isFavorite ? unfavorite(currentTrack) : favorite(currentTrack));
-    } catch (cause) {
-      error = cause.message;
-    }
+    return toggleFavorite(currentTrack);
   }
 
   async function loadWrapped(year) {
@@ -2379,7 +3092,7 @@
     listenedSeconds = 0;
     listenedAt = 0;
     // Very short previews are noise, and the API rejects them anyway.
-    if (!track || track.remote || seconds < 5) return Promise.resolve();
+    if (!track || track.remote || track.offline || seconds < 5) return Promise.resolve();
     const headers = new Headers({ "Content-Type": "application/json" });
     if (sessionToken) headers.set("Authorization", `Bearer ${sessionToken}`);
     return fetch(`${API_BASE}/api/stats/plays`, {
@@ -2427,6 +3140,8 @@
       {showDevicesPanel}
       {playlists}
       {selectedPlaylistId}
+      favoriteSelected={selectedPlaylist?.automatic || false}
+      favoriteCount={favorites.length}
       {dragOverPlaylistId}
       bind:playlistName
       {profile}
@@ -2438,6 +3153,8 @@
       onUpload={upload}
       onCreatePlaylist={createPlaylist}
       onSelectPlaylist={selectPlaylist}
+      onOpenFavorites={openFavorites}
+      onPlayFavorites={playFavorites}
       onPlayPlaylist={playPlaylist}
       onDragOver={dragTrackOver}
       onDragLeave={leavePlaylistDrop}
@@ -2464,14 +3181,24 @@
       {#if activeView === "jam"}
         <JamPage
           {jamCode}
+          {remoteJamId}
           {jamState}
           {jamError}
           bind:jamJoinCode
           bind:jamSearch
           {tracks}
           {profile}
+          {playlists}
+          {remoteJams}
+          remoteFriends={jamRemoteFriends}
+          remotePlaylistTracks={remoteJamPlaylistTracks}
+          bind:jamInvitePlaylistId
+          bind:jamInviteFriendKey
+          {jamInviteStatus}
           onCreate={createJam}
           onJoin={joinJam}
+          onRemoteJoin={joinRemoteJam}
+          onInviteRemote={inviteRemoteJam}
           onLeave={leaveJam}
           onEnd={endJam}
           onTogglePlayback={togglePlayback}
@@ -2500,13 +3227,19 @@
           {storageBusy}
           {storageStatus}
           onChangeStorageMode={changeStorageMode}
+          {genreLookupEnabled}
+          onChangeGenreLookup={setGenreLookupEnabled}
           {federationSettings}
           {federationBusy}
           {federationStatus}
           {federationSecret}
           bind:federationUrl
           onChangeFederationMode={changeFederationMode}
+          onChangeFederationOutboxPage={changeFederationOutboxPage}
+          onRetryFederationDelivery={retryFederationDelivery}
           onAddFederationInstance={addFederationInstance}
+          onBlockFederationInstance={blockFederationInstance}
+          onUnblockFederationInstance={unblockFederationInstance}
           onRemoveFederationInstance={removeFederationInstance}
           onAcceptFederationRequest={acceptFederationRequest}
           onRejectFederationRequest={rejectFederationRequest}
@@ -2545,9 +3278,22 @@
           onRevokeInvitation={revokeInvitation}
           onDeleteGuest={deleteGuest}
         />
+      {:else if activeView === "offline"}
+        <OfflineDownloadsPage
+          downloads={offlineDownloads}
+          status={offlineStatus}
+          usedBytes={offlineUsedBytes}
+          quotaBytes={offlineQuotaBytes}
+          maxFileBytes={offlineMaxFileBytes}
+          onPlay={playOfflineDownload}
+          onDelete={deleteOfflineDownload}
+        />
       {:else if activeView === "playlists"}
         <PlaylistsPage
           {playlists}
+          favoriteCount={favorites.length}
+          onOpenFavorites={openFavorites}
+          onPlayFavorites={playFavorites}
           bind:playlistName
           bind:csvPlaylistName
           {csvImporting}
@@ -2560,7 +3306,11 @@
           onSelectPlaylist={selectPlaylist}
           onToggleLibrary={togglePlaylistLibrary}
           onPlayPlaylist={playPlaylist}
+          onSetVisibility={setPlaylistVisibility}
+          onSetDownloads={setPlaylistDownloads}
           onPlayRemoteTrack={playRemoteTrack}
+          onDownloadRemoteTrack={downloadRemoteTrack}
+          offlineStatus={offlineStatus}
           {remotePlaylists}
           {remotePlaylistDetail}
           {remotePlaylistsStatus}
@@ -2570,6 +3320,16 @@
           onLoadRemoteShares={loadRemoteShares}
           onShareRemote={sharePlaylistWithRemote}
           onRevokeRemoteShare={revokeRemotePlaylistShare}
+          onToggleRemoteDownload={toggleRemotePlaylistDownloads}
+          {publicPlaylistInstances}
+          bind:publicPlaylistInstanceId
+          {publicPlaylists}
+          publicPlaylistsTotal={publicPlaylistsTotal}
+          {publicPlaylistsStatus}
+          {publicPlaylistsBusy}
+          onLoadPublicPlaylists={loadPublicPlaylists}
+          onLoadMorePublicPlaylists={loadMorePublicPlaylists}
+          onAddPublicPlaylist={addPublicPlaylist}
           {remoteLibraries}
           {remoteLibraryDetail}
           {remoteLibrariesStatus}
@@ -2608,10 +3368,16 @@
         <header class="topbar">
           <label class="search-box">
             <span aria-hidden="true">⌕</span>
-            <input class="search" bind:this={searchInput} bind:value={searchQuery} placeholder="¿Qué quieres reproducir?" />
+            <input
+              class="search"
+              bind:this={searchInput}
+              bind:value={searchQuery}
+              oninput={scheduleRemoteSearch}
+              placeholder="¿Qué quieres reproducir?"
+            />
           </label>
           {#if searchQuery.trim()}
-            <button class="search-clear" onclick={() => searchQuery = ""} aria-label="Limpiar búsqueda" title="Limpiar búsqueda">×</button>
+            <button class="search-clear" onclick={() => { searchQuery = ""; clearRemoteSearch(); }} aria-label="Limpiar búsqueda" title="Limpiar búsqueda">×</button>
           {/if}
         </header>
       {/if}
@@ -2619,9 +3385,15 @@
       {#if activeView === "library" && searchQuery.trim()}
         <SearchResults
           results={searchResults}
+          trackGroups={federatedTrackGroups}
+          {remoteSearchBusy}
+          {remoteSearchInstances}
+          {remoteSearchSkipped}
+          remoteSearchStatus={remoteSearchStatus}
           {currentTrack}
           {isPlaying}
           onPlayTrack={playTrack}
+          onPlayRemoteMatch={playRemoteSearchMatch}
           onPlayCollection={playCollection}
           onEnqueue={enqueueTrack}
           onOpenArtist={openArtist}
@@ -2631,11 +3403,16 @@
           {selectedPlaylist}
           {currentTrack}
           {isPlaying}
+          {favorites}
+          onFavorite={toggleFavorite}
           onOpenArtist={openArtist}
           onUploadCover={uploadPlaylistCover}
           onShare={openSharePanel}
+          onSetVisibility={setPlaylistVisibility}
+          onSetDownloads={setPlaylistDownloads}
           onToggleLibrary={togglePlaylistLibrary}
           onPlayTrack={playTrack}
+          onPlayCollection={playCollection}
           onEnqueue={enqueueTrack}
           onRemove={removeFromPlaylist}
           onDragStart={startTrackDrag}
@@ -2646,13 +3423,17 @@
           {visibleTracks}
           {currentTrack}
           {isPlaying}
+          {favorites}
           {selectedTrackIds}
           {uploading}
           onUpload={upload}
           onPlayTrack={playTrack}
           onEnqueue={enqueueTrack}
           onOpenPlaylistPicker={openTrackPlaylistPicker}
-          onFavorite={favorite}
+          onFavorite={toggleFavorite}
+          onEnrichGenre={enrichTrackGenre}
+          {genreLookupBusyTrackId}
+          {genreLookupStatus}
           onDelete={deleteTrack}
           onToggleSelection={toggleTrackSelection}
           onDragStart={startTrackDrag}
@@ -2715,7 +3496,7 @@
         {shuffleMode}
         {loopMode}
         {showQueuePanel}
-        queueLength={playbackQueue.length}
+        {queueLength}
         {progress}
         {duration}
         {volume}
@@ -2778,8 +3559,8 @@
         {shuffleMode}
         {loopMode}
         favorite={favorites.some((item) => item.id === currentTrack.id)}
-        canFavorite={!currentTrack.remote}
-        queueLength={playbackQueue.length}
+        canFavorite={!currentTrack.remote && !currentTrack.offline}
+        {queueLength}
         onClose={() => nowPlayingOpen = false}
         onTogglePlayback={togglePlayback}
         onPrevious={playPrevious}
@@ -2796,12 +3577,16 @@
     {#if showQueuePanel}
       <QueuePanel
         {playbackQueue}
+        {tracks}
         {currentTrack}
         {playerVisible}
         raised={nowPlayingOpen}
         onClose={() => showQueuePanel = false}
         onPlayTrack={playTrack}
         onRemove={removeQueuedTrack}
+        onMove={moveQueuedTrack}
+        onClear={clearPlaybackQueue}
+        onEnqueue={enqueueTrack}
       />
     {/if}
   </div>

@@ -31,6 +31,7 @@ from apps.api.routers import (
     federation_audio,
     federation_friends,
     federation_items,
+    federation_jams,
     federation_library,
     federation_profiles,
     federation_playlists,
@@ -39,8 +40,10 @@ from apps.api.routers import (
     item_shares,
     jams,
     maintenance,
+    offline_downloads,
     playlists,
     remote_items,
+    remote_jams,
     remote_library,
     remote_playlists,
     stats,
@@ -215,6 +218,7 @@ app.include_router(federation.router)
 app.include_router(federation_audio.router)
 app.include_router(federation_friends.router)
 app.include_router(federation_items.router)
+app.include_router(federation_jams.router)
 app.include_router(federation_library.router)
 app.include_router(federation_profiles.router)
 app.include_router(federation_playlists.router)
@@ -225,7 +229,9 @@ app.include_router(tracks.router)
 app.include_router(playlists.router)
 app.include_router(remote_library.router)
 app.include_router(remote_playlists.router)
+app.include_router(offline_downloads.router)
 app.include_router(jams.router)
+app.include_router(remote_jams.router)
 app.include_router(devices.router)
 app.include_router(favorites.router)
 app.include_router(item_shares.router)

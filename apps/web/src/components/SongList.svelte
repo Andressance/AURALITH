@@ -8,6 +8,17 @@
   export let onEnqueue;
   export let onShare = () => {};
   export let showAlbum = true;
+
+  let feedbackTrackId = null;
+  let feedbackTimer;
+
+  async function enqueue(track) {
+    const succeeded = await onEnqueue(track);
+    if (succeeded === false) return;
+    feedbackTrackId = track.id;
+    clearTimeout(feedbackTimer);
+    feedbackTimer = setTimeout(() => feedbackTrackId = null, 800);
+  }
 </script>
 
 <div class="song-list">
@@ -34,10 +45,11 @@
       <span class="song-duration">{formatTime(track.duration)}</span>
       <button
         class="song-action"
-        onclick={() => onEnqueue(track)}
-        aria-label={`Añadir ${text(track.title, "canción")} a la cola`}
-        title="Añadir a la cola"
-      >＋</button>
+        class:action-success={feedbackTrackId === track.id}
+        onclick={() => enqueue(track)}
+        aria-label={feedbackTrackId === track.id ? `Añadida ${text(track.title, "canción")} a la cola` : `Añadir ${text(track.title, "canción")} a la cola`}
+        title={feedbackTrackId === track.id ? "Añadida a la cola" : "Añadir a la cola"}
+      >{feedbackTrackId === track.id ? "✓" : "＋"}</button>
       <button
         class="song-action"
         onclick={() => onShare(track)}

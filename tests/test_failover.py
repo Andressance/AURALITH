@@ -47,6 +47,7 @@ def test_unreachable_primary_starts_on_the_standby(databases):
     assert choice.standby_url == ""
     assert choice.failover is True
     assert "127.0.0.1" in choice.reason
+    assert "secret" not in choice.reason
 
 
 def test_a_recorded_failover_keeps_the_standby_without_probing(databases):

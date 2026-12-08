@@ -170,6 +170,27 @@ def test_a_grant_stops_at_the_request_ceiling(rows):
         assert stored.requests == audio.MAX_GRANT_REQUESTS
 
 
+def test_stale_sessions_cannot_overrun_the_request_ceiling(rows):
+    grant, _ = _issue(rows)
+    with SessionLocal() as db:
+        stored = db.get(RemoteAudioGrant, grant.id)
+        stored.requests = audio.MAX_GRANT_REQUESTS - 1
+        db.commit()
+
+    # Both sessions observe the last available use before either claims it.
+    with SessionLocal() as first_db, SessionLocal() as stale_db:
+        first = first_db.get(RemoteAudioGrant, grant.id)
+        stale = stale_db.get(RemoteAudioGrant, grant.id)
+        assert first.requests == stale.requests == audio.MAX_GRANT_REQUESTS - 1
+
+        assert audio.claim_request(first_db, first, now=BASE) is True
+        assert audio.claim_request(stale_db, stale, now=BASE) is False
+
+    with SessionLocal() as db:
+        saved = db.get(RemoteAudioGrant, grant.id)
+        assert saved.requests == audio.MAX_GRANT_REQUESTS
+
+
 def test_reissuing_replaces_old_grants_for_the_same_resource(rows):
     issued = [_issue(rows)[1] for _ in range(audio.MAX_GRANTS_PER_RESOURCE + 2)]
 

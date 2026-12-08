@@ -28,6 +28,8 @@
   let dragOffset = 0;
   let dragStart = null;
   let sheet;
+  let favoriteFeedback = false;
+  let favoriteFeedbackTimer;
 
   // Listeners are attached outside the template: the sheet is a container, not a
   // control, and Svelte asks for an interactive role on elements with touch handlers.
@@ -74,6 +76,14 @@
     }
     dragOffset = 0;
   }
+
+  async function toggleFavorite() {
+    const succeeded = await onToggleFavorite();
+    if (succeeded === false) return;
+    favoriteFeedback = true;
+    clearTimeout(favoriteFeedbackTimer);
+    favoriteFeedbackTimer = setTimeout(() => favoriteFeedback = false, 800);
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -115,7 +125,8 @@
         <button
           class="np-favorite"
           class:active={favorite}
-          onclick={onToggleFavorite}
+          class:action-success={favoriteFeedback}
+          onclick={toggleFavorite}
           disabled={!canFavorite}
           aria-pressed={favorite}
           aria-label={canFavorite ? (favorite ? "Quitar de favoritos" : "Añadir a favoritos") : "No disponible para pistas de otras instancias"}

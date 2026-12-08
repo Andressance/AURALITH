@@ -22,13 +22,19 @@
   export let onExportHistory;
   export let onDeleteHistory;
   export let onChangeStorageMode = () => {};
+  export let genreLookupEnabled = false;
+  export let onChangeGenreLookup = () => {};
   export let federationSettings = null;
   export let federationBusy = false;
   export let federationStatus = "";
   export let federationSecret = "";
   export let federationUrl = "";
   export let onChangeFederationMode = () => {};
+  export let onChangeFederationOutboxPage = () => {};
+  export let onRetryFederationDelivery = () => {};
   export let onAddFederationInstance = () => {};
+  export let onBlockFederationInstance = () => {};
+  export let onUnblockFederationInstance = () => {};
   export let onRemoveFederationInstance = () => {};
   export let onAcceptFederationRequest = () => {};
   export let onRejectFederationRequest = () => {};
@@ -109,6 +115,20 @@
       <button type="submit" class="profile-save">Guardar cambios</button>
     </div>
   </form>
+  <section class="profile-account-actions">
+    <div>
+      <span>Géneros de canciones</span>
+      <p>MusicBrainz es gratuito. Las consultas automáticas están desactivadas por defecto en este navegador y solo envían el nombre del artista; también puedes completar géneros manualmente desde la biblioteca.</p>
+    </div>
+    <label class="remote-profile-stats-toggle">
+      <input
+        type="checkbox"
+        checked={genreLookupEnabled}
+        onchange={(event) => onChangeGenreLookup(event.currentTarget.checked)}
+      />
+      <span>Buscar géneros automáticamente al subir canciones sin género</span>
+    </label>
+  </section>
   <section class="profile-account-actions">
     <div>
       <span>Perfil remoto</span>
@@ -251,8 +271,46 @@
             <p class="history-status">
               {federationSettings.outbox.pending}
               {federationSettings.outbox.pending === 1 ? "entrega pendiente" : "entregas pendientes"}:
-              la cola se vacía cuando la otra instancia vuelve a responder.
+              la cola se reintenta automáticamente.
             </p>
+            {#each federationSettings.outbox.deliveries || [] as delivery (delivery.id)}
+              <div class="federation-instance">
+                <div>
+                  <strong>{delivery.instance_name || delivery.instance_id}</strong>
+                  <span>
+                    {delivery.path} · {delivery.attempts} {delivery.attempts === 1 ? "intento" : "intentos"}
+                    · Próximo intento {new Date(delivery.next_attempt_at).toLocaleString()}
+                  </span>
+                  {#if delivery.last_error}
+                    <span>Último error: {delivery.last_error}</span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  title="Reintentar la cola de esta instancia respetando el orden"
+                  onclick={() => onRetryFederationDelivery(delivery.id)}
+                  disabled={federationBusy}
+                >Reintentar cola</button>
+              </div>
+            {/each}
+            {#if federationSettings.outbox.pending > federationSettings.outbox.limit}
+              <div class="friends-actions">
+                <button
+                  type="button"
+                  onclick={() => onChangeFederationOutboxPage(Math.max(0, federationSettings.outbox.offset - federationSettings.outbox.limit))}
+                  disabled={federationBusy || federationSettings.outbox.offset === 0}
+                >Anterior</button>
+                <span>
+                  {federationSettings.outbox.offset + 1}–{Math.min(federationSettings.outbox.offset + federationSettings.outbox.limit, federationSettings.outbox.pending)}
+                  de {federationSettings.outbox.pending}
+                </span>
+                <button
+                  type="button"
+                  onclick={() => onChangeFederationOutboxPage(federationSettings.outbox.offset + federationSettings.outbox.limit)}
+                  disabled={federationBusy || !federationSettings.outbox.has_more}
+                >Siguiente</button>
+              </div>
+            {/if}
           {/if}
           {#each federationSettings.instances as instance (instance.instance_id)}
             <div class="federation-instance">
@@ -260,13 +318,38 @@
                 <strong>{instance.name || instance.base_url}</strong>
                 <span>{instance.base_url} · {instance.status === "paired" ? "emparejada" : "sin confirmar"}</span>
               </div>
-              <button
-                type="button"
-                onclick={() => onRemoveFederationInstance(instance.instance_id)}
-                disabled={federationBusy}
-              >Quitar</button>
+              <div class="friends-actions">
+                <button
+                  type="button"
+                  onclick={() => onRemoveFederationInstance(instance.instance_id)}
+                  disabled={federationBusy}
+                  title="Desempareja y elimina los datos compartidos, pero permite volver a emparejar."
+                >Quitar</button>
+                <button
+                  type="button"
+                  onclick={() => onBlockFederationInstance(instance.instance_id)}
+                  disabled={federationBusy}
+                  title="Desempareja, elimina los datos compartidos y rechaza futuras solicitudes."
+                >Bloquear</button>
+              </div>
             </div>
           {/each}
+          {#if federationSettings.blocked_instances?.length}
+            <p class="friends-label">Instancias bloqueadas</p>
+            {#each federationSettings.blocked_instances as instance (instance.instance_id)}
+              <div class="federation-instance">
+                <div>
+                  <strong>{instance.name || instance.base_url}</strong>
+                  <span>{instance.base_url} · bloqueada</span>
+                </div>
+                <button
+                  type="button"
+                  onclick={() => onUnblockFederationInstance(instance.instance_id)}
+                  disabled={federationBusy}
+                >Desbloquear</button>
+              </div>
+            {/each}
+          {/if}
           {#if federationSettings.requests?.length}
             <p class="friends-label">Solicitudes de emparejamiento</p>
             {#each federationSettings.requests as request (request.instance_id)}
