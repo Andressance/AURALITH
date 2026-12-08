@@ -1,14 +1,14 @@
 """Force RLS on public application tables
 
 Revision ID: a0b1c2d3e4f5
-Revises: f8a9b0c1d2e3
+Revises: d0e1f2a3b4c5
 Create Date: 2026-12-08
 """
 
 from alembic import op
 
 revision = "a0b1c2d3e4f5"
-down_revision = "f8a9b0c1d2e3"
+down_revision = "d0e1f2a3b4c5"
 branch_labels = None
 depends_on = None
 
