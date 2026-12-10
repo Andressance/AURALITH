@@ -8,6 +8,16 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Fixed
 
+- Tables added after the initial Supabase schema (the Alembic version table,
+  invitations, hidden tracks, jams, listening history, stats, playlist shares and
+  instance settings) were still exposed through PostgREST because only the original
+  tables had RLS. A PostgreSQL migration now enables RLS on every public table,
+  revokes `anon`, `authenticated` and `PUBLIC`, and removes their default grants for
+  future tables, without changing the API's own privileged connection.
+- An unsolicited pairing no longer becomes a peer on its own: it waits for the
+  instance owner's approval, so a fake instance can only churn the request queue and
+  can neither fill the peer table nor evict a legitimate pairing. Accepting is the only
+  way to add a peer, and a full table is resolved by removing one, never by churn.
 - A database created before Alembic kept the columns it started with, so a deploy that
   had to run on the Supabase standby died with `column users.display_name does not
   exist`: a new migration now adds the tables and columns the models have and the
@@ -20,6 +30,138 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- An automatic "Canciones que me gustan" playlist in the sidebar and playlist
+  library, kept in sync with favorites. Queue and favorite actions now give a brief
+  animated confirmation after they succeed, with reduced-motion support.
+- Public and private playlist visibility. Owners can switch playlists between the
+  two states; paired instances can browse a bounded catalogue of public playlists,
+  add a read-only reference without becoming friends, refresh it, and stream its
+  tracks from the source. Private playlists remain available only through the
+  existing explicit shares, and a public reference disappears when refreshed after
+  its owner makes the source playlist private.
+- Offline copies of remote playlist tracks, when the source owner explicitly enables
+  downloads for a public playlist or an individual friend share. The receiver
+  validates MP3/FLAC audio, enforces a configurable per-account quota and file cap,
+  stores copies through its configured storage provider, and purges them when a
+  revocation or disabling playlist update arrives. Public playlist copies are cleaned
+  up on refresh; offline copies are served by the receiving instance, not the browser.
+- Federated jams between accepted remote friends. The host invites a friend using an
+  audio-enabled shared playlist; the recipient gets a joinable invitation, can control
+  playback and edit the queue, and receives only playlist-scoped metadata. Signed
+  requests recheck the friendship and audio share, while the browser streams through
+  the existing per-track grants. Remote clients poll room state; local jams keep their
+  WebSocket synchronization. Federation protocol version 14 announces
+  `federated-jams` and the playlist-scoped `remote-playlist-downloads` capability.
+- Federation protocol version 12, which announces public playlist discovery as
+  `public-playlists`.
+- Remote profiles with per-account privacy: each account chooses whether accepted
+  remote friends can open its profile and whether it includes counts of visible
+  tracks, playlists and what is shared with that friend. The signed profile endpoint
+  requires an accepted friendship, returns no titles, paths or audio, and is asked
+  fresh on every open, so switching to private takes effect immediately. The friends
+  list now has a "Ver perfil" action and the profile page has the two switches.
+- Federation protocol version 10, which announces remote profiles as
+  `remote-profiles`.
+- Sharing one track or one album with an accepted remote friend: the owner picks a
+  track or an album and a friend, and the other instance stores a read-only reference
+  with titles, credits and durations only. Opening it asks the source for a fresh
+  snapshot, so hidden or deleted tracks disappear without a push. Each track plays
+  through the existing short-lived grant and the browser streams it directly from the
+  source; nothing is copied. Revoking the share, deleting a track shared on its own,
+  blocking or removing the friend, or unpairing the instance stops playback and removes
+  the reference, and a deletion of a track revokes only the shares that named it.
+- Federation protocol version 9, which announces single-track and single-album sharing
+  as `remote-items`.
+- Authorized audio from a granted remote library: opening a friend's library can now
+  show play per track, but only when the owner turned audio on for that grant. The
+  permission is separate from browsing and defaults off, so sharing a catalogue keeps
+  its previous meaning. Each track still gets a short-lived grant and the browser
+  streams it from the source over HTTP Range; the listener never stores or proxies the
+  bytes. Every stream re-checks the library grant, its `allow_audio` switch, the
+  accepted friendship and the track's visibility, so turning audio off, revoking the
+  grant, hiding or deleting the track, blocking the friend or unpairing stops a token
+  that is already alive. The owner toggles it with
+  `PATCH /api/remote-library/shares/{share_id}`.
+- Federation protocol version 8, which announces library audio as
+  `remote-library-audio`; the library detail reports whether the source allows it, so
+  the player only offers tracks the source can actually serve.
+- Authorized remote audio playback for shared playlists: a listener's instance asks the
+  source, with a signed request, for a short-lived grant per track (120 s by default)
+  and hands the URL to the browser, which streams directly from the instance that owns
+  the audio over HTTP Range. Nothing is copied: the receiver creates no audio file and
+  no track row, and never proxies the bytes. Every stream request re-checks the share,
+  the per-share `allow_audio` switch, the accepted friendship and the track's membership
+  in the playlist, so blocking or removing the friend, revoking the share, deleting the
+  playlist or track, or unpairing ends playback immediately instead of waiting for the
+  token to expire. Grants are stored only as a SHA-256 digest, are capped per resource
+  and in total, expire on a clamped TTL, and their tokens are redacted from the access
+  log. The web player adds play per remote track, requests one fresh grant when a token
+  expires while paused or seeking, and keeps remote tracks out of favorites, listening
+  history and device handoff.
+- Federation protocol version 6, which announces the signed audio-grant endpoint and
+  the tokenized stream as `remote-audio`.
+- An owner can turn audio off for one remote share at share time or later with
+  `PATCH /api/playlists/{id}/remote-shares/{share_id}`; the default when sharing is on.
+- Remote playlists report whether the source announced audio playback, and the shared
+  view says that audio comes from the other instance.
+- Read-only remote playlists: an owner shares a playlist with an accepted remote friend
+  and the other instance stores a reference with the title, owner, instance and ordered
+  track metadata. No audio, storage path or numeric account id crosses the wire. The
+  source pushes a fresh snapshot when tracks are added or removed, the receiver can ask
+  for a refresh, and revoking the share (or the source answering 404) removes the
+  reference instead of leaving stale access. Installing a reference requires an accepted
+  remote friendship, so a paired but unrelated instance is refused with 403. Removing or
+  blocking the friend, deleting the source playlist and unpairing the instance all
+  withdraw the playlists in both directions instead of leaving rows behind.
+- Federation protocol version 5, which announces the remote-playlist endpoints as
+  `remote-playlists`.
+- Federation protocol version 4: an unsolicited pairing waits for the receiving
+  owner's approval, announced as `approved-pairing`.
+- Pairing is symmetric: adding an instance by URL stores both sides in one step. The
+  initiator generates the secret and sends it with a proof, the receiver checks that
+  URL against its own discovery document and refuses a claimed id that does not match,
+  then signs a request back, so no secret is copied by hand. The manual paste is kept
+  as a fallback for an older or unreachable peer, and `AURALITH_PUBLIC_URL` says which
+  URL this instance advertises. Removing a pair is propagated, so the other side
+  forgets this instance too.
+- Federation protocol version 2, announced in `/.well-known/auralith` together with
+  `symmetric-pairing` and `signed-unpair`: a peer running only version 1 is now refused
+  instead of ending up with a one-sided pair it cannot remove from the other side.
+- Remote friends: add an account of a paired instance by `usuario@instancia`, send a
+  request, accept or decline it, remove the friend and block or unblock across
+  instances. Each account gets an opaque `federation_key`, and requests carry only that
+  key and the username its owner shows, never a numeric id. Blocks hold on both sides
+  even if one instance is offline, and only paired instances can call the signed
+  endpoints. Being friends still grants no access to a library or a playlist.
+- Federation protocol version 3, which announces the remote-friends endpoints.
+- A federation suite with two real instances (`tests/test_federation_live.py`): two
+  uvicorn processes with separate databases and storage on loopback, so pairing,
+  signatures, replay refusal, private instances and unpairing are tested over real
+  sockets. It never touches a deployment; `AURALITH_FEDERATION_LIVE=0` skips it, and
+  the loopback allowance only applies to a development instance that lists the exact
+  origins.
+- Local friends: send, accept, decline and cancel requests by username, remove a friend
+  and block or unblock an account. A blocked account cannot send new requests back, and
+  blocking revokes every playlist share between the pair in both directions, and neither
+  side can share a playlist with the other while the block lasts. Friendships are mutual
+  and local to the instance.
+- Share a playlist with a friend in one click from the share panel, reusing the existing
+  viewer/editor shares; a non-friend is refused with 403 and removing the friend leaves
+  already-granted playlist access untouched.
+- The owner chooses from the profile whether the instance is private or federated. A private
+  instance answers 404 to `/.well-known/auralith` and refuses signed requests, so a stranger
+  cannot even learn its id; the choice is stored and overrides
+  `AURALITH_FEDERATION_ENABLED`, which is only the starting value.
+- The federation card in the profile shows the instance identity and the paired instances,
+  pairs with another instance by URL and removes it. The pairing secret is shown once.
+- Uploads are judged by their content: an ID3 tag over arbitrary bytes, a frame header
+  without audio behind it, or a file whose real container does not match its extension are
+  refused with 400 instead of reaching storage or becoming a zero-duration track.
+- Federation foundation (V2): an instance publishes its identity at
+  `GET /.well-known/auralith`, pairs with another instance by URL with a secret that is
+  shown once, and accepts HMAC-signed requests that are refused when stale or replayed.
+  `AURALITH_FEDERATION_ENABLED` keeps it off by default; remote friends and remote
+  libraries are not implemented yet.
 - Full-screen now-playing view in the style of a streaming app: large artwork, scrubable
   progress with elapsed and remaining time, transport controls, favorites, volume and a
   shortcut to the artist. It opens from the mini player and closes by pulling it down.

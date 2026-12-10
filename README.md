@@ -17,7 +17,7 @@
 <br>
 
 > **Ahora:** MVP personal, ligero y autoalojado. **Visión:** una red musical federada, sin servidor central obligatorio.
-> La federación y el procesamiento avanzado que se describen abajo son objetivos de diseño, no funciones disponibles en el MVP actual.
+> La federación permite emparejar y moderar instancias, conectar amigos, compartir playlists privadas y descubrir playlists públicas. La búsqueda de canciones agrupa coincidencias de playlists públicas, muestra el origen y la latencia de respuesta, y permite reproducir sin suscribirse ni consultar bibliotecas privadas. El audio remoto se reproduce desde su origen con autorización; las pistas de playlists remotas también pueden descargarse cuando el dueño lo permite, con cuota y limpieza al revocar. Los jams federados sincronizan una playlist compartida con un amigo remoto. El autocompletado de géneros con MusicBrainz es opcional y está desactivado por defecto.
 
 <a id="english"></a>
 
@@ -66,7 +66,7 @@ The backend is not coupled to Supabase or to a local installation:
 - ZIP backup and SQLite restore
 - Docker Compose deployment
 
-This is the complete V1 feature set. V1.5 (local friends) and V2 (federation) are not implemented.
+This is the complete V1 feature set. V1.5 local friends are implemented: requests, acceptance, removal, blocking and sharing playlists with friends through the existing playlist shares. V2 federation includes instance identity, discovery, owner-approved pairing, signed requests, instance blocking, remote friends, public and private remote playlists, deduplicated search over public playlists, sharing one track or one album, remote profiles with per-account privacy switches, authorized remote audio, opt-in read-only remote libraries, playlist-scoped federated jams and quota-limited offline copies of remote playlist tracks behind `AURALITH_FEDERATION_ENABLED` (off by default).
 
 ### Neon database and storage
 
@@ -100,7 +100,7 @@ Alternatively, use `AURALITH_STORAGE_PROVIDER=supabase` with Supabase Storage va
    - Copy the host from the **Connect** dialog: `aws-<n>` is a cluster index, not part of the region, and `aws-0` is not a safe default (it answers `tenant/user ... not found`). If the project is not on the configured index, the API probes the other indexes at startup.
    - Avoid the direct connection on port `5432` (`db.<ref>.supabase.co`): it is IPv6-only on the free plan and Render has no IPv6.
    - The SQLAlchemy URL should use `postgresql+psycopg://` and include `sslmode=require` when supported.
-2. Apply `supabase/migrations/202611230001_initial.sql`.
+2. Apply `supabase/migrations/202611230001_initial.sql`. On PostgreSQL the API's migrations then enable and force RLS on every public table and revoke `anon`, `authenticated` and `PUBLIC`; if you manage SQL by hand, also apply `supabase/migrations/202612080001_enable_rls_all_public_tables.sql` after the schema exists and after any change that adds tables.
 3. Create a private Supabase Storage bucket named `music`.
 4. Deploy `apps/api` to Render using `render.yaml` or the Dockerfile.
 5. Set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `SUPABASE_STORAGE_BUCKET`, `AURALITH_OWNER_PASSWORD`, `AURALITH_CORS_ORIGINS=https://<your-vercel-app>.vercel.app`, and `AURALITH_COOKIE_SAMESITE=none`.
@@ -772,6 +772,54 @@ Cada entrada solo necesita `type`; los campos que omitas se leen de las variable
 
 El propietario puede cambiar entre **Copias** y **Repartido** desde la sección *Almacenamiento* del perfil, sin tocar Render: la elección se guarda en la base (`instance_settings`), se aplica al momento y sobrevive a reinicios. `AURALITH_STORAGE_MODE` solo marca el valor inicial cuando aún no hay nada guardado.
 
+## Federación (V2, primera fase)
+
+La federación permite que usuarios de instancias distintas interactúen sin un servidor central. Incluye identidad, descubrimiento, emparejamiento con aprobación, peticiones firmadas, amistades, playlists públicas y compartidas, bibliotecas e items remotos de solo lectura, streaming autorizado, moderación de instancias y búsqueda federada de pistas públicas. Está probada con dos servidores locales aislados; antes de considerarla lista para producción hay que validar la configuración y conectividad de las instancias reales. Por defecto la instancia es **privada** y no responde ni siquiera a `/.well-known/auralith`.
+
+- **Privada o federada, desde el perfil**: el propietario elige en *Perfil → Federación* (o con `POST /api/federation/settings` y `{"mode": "private"|"federated"}`). La elección se guarda en `instance_settings`, se aplica al momento y sobrevive a reinicios; `AURALITH_FEDERATION_ENABLED` solo marca el valor inicial de una instalación nueva.
+- **La tarjeta de Federación** muestra identidad, emparejamientos, solicitudes, entregas pendientes y controles para añadir, quitar, bloquear y desbloquear instancias. El secreto de emparejamiento se enseña una única vez, en el momento de crearlo.
+
+- **Identidad**: un `instance_id` y un secreto de firma que se crean una vez y viven en `instance_settings`, así sobreviven a reinicios y despliegues. Se publica solo el id (y el nombre, `AURALITH_INSTANCE_NAME`) en `GET /.well-known/auralith`.
+- **Descubrimiento**: `POST /api/federation/instances` con `{"url": "https://otra-instancia"}` lee el `/.well-known/auralith` remoto. Solo se acepta HTTPS, sin credenciales ni query, sin seguir redirecciones y rechazando hosts que resuelvan a loopback, rangos privados, link-local (metadatos de nube) o reservados.
+- **Emparejamiento con aprobación**: añades la instancia por URL y la otra recibe una solicitud; su propietario la acepta o la rechaza desde *Perfil → Federación* (`GET /api/federation/requests`, `POST .../accept`, `DELETE ...`). La que inicia genera el secreto y lo envía con una prueba que lo liga a su id y a su URL pública; la receptora comprueba contra el `/.well-known/auralith` que el id no es de otra instancia y guarda la solicitud **sin crear un peer**. Hasta que el propietario acepta, la instancia ajena no puede firmar peticiones ni ocupar una plaza, así que una instancia falsa solo puede hacer churn en su propia cola y nunca desalojar ni bloquear un emparejamiento legítimo. Si el propietario ya había añadido a esa instancia por URL, se confirma al momento. `AURALITH_PUBLIC_URL` indica qué URL anuncia la instancia que inicia (detrás de un proxy conviene fijarla). Si la otra instancia es antigua o no responde, el emparejamiento cae al modo manual: `secret_created: true` y el secreto se enseña **una sola vez** para pegarlo allí, o se fuerza con `{"manual": true}`.
+- **Desemparejar se propaga**: `DELETE /api/federation/instances/{id}` avisa por petición firmada a `POST /api/federation/unpair`, así que la otra instancia también olvida a esta; la respuesta trae `peer_notified`. Emparejarse sigue sin dar acceso a nada: solo intercambia identidad y una clave de firma.
+- **Amigos remotos**: con `usuario@instancia` se busca la cuenta en la instancia emparejada (`POST /api/friends/remote`), se envía la solicitud firmada, y la otra persona la acepta o rechaza desde su perfil. Se puede quitar al amigo y bloquear o desbloquear en ambos sentidos: el bloqueo local manda aunque la otra instancia esté caída, y al desbloquear se avisa para limpiar su lado. Cada cuenta tiene una `federation_key` opaca y las peticiones solo llevan esa clave y el nombre visible, nunca un id numérico. Nada da acceso por sí solo: las playlists se comparten una a una y la biblioteca se concede aparte, amigo a amigo, y cada permiso se puede retirar cuando quieras.
+- **Playlists remotas de solo lectura**: desde una playlist propia, *Compartir* envía la lista a un amigo de otra instancia (`POST /api/playlists/{id}/remote-shares`). La instancia receptora guarda una referencia con título, propietario, instancia y pistas ordenadas, sin audio ni rutas de almacenamiento, y la muestra en *Playlists → Compartidas contigo* (`GET /api/remote-playlists`). El origen empuja la lista otra vez al añadir o quitar pistas, y `POST /api/remote-playlists/{id}/refresh` la pide de nuevo. `DELETE /api/playlists/{id}/remote-shares/{share_id}` corta el acceso: la referencia desaparece en el otro lado, y un refresco que recibe 404 también la borra. Solo un amigo remoto aceptado puede recibirla; estar emparejado no basta. Quitar o bloquear al amigo retira las playlists remotas en ambos sentidos, y borrar la playlist o desemparejar la instancia también elimina las referencias.
+- **Playlists públicas y búsqueda federada**: el propietario puede marcar playlists como públicas y añadir referencias de otras instancias emparejadas. La búsqueda federada solo consulta pistas presentes en playlists públicas de pares compatibles; agrupa duplicados por ISRC o, si falta, por título y artista normalizados. Muestra las instancias que ofrecen cada resultado y la latencia de respuesta de búsqueda (no el ancho de banda del audio). Se puede reproducir desde el origen sin suscribirse a la playlist; las playlists privadas y las bibliotecas no participan en esta búsqueda.
+- **Bibliotecas remotas de solo lectura**: desde *Perfil → Amigos*, junto a un amigo de otra instancia, *Compartir biblioteca* crea una concesión explícita (`POST /api/remote-library/shares`) y avisa al otro lado por petición firmada. La instancia del amigo solo guarda a quién pertenece y cuánto hay; al abrirla (`GET /api/remote-library/{id}`) pide los metadatos al origen, que responde únicamente mientras existan la concesión y la amistad. No se copia ni se cachea el catálogo, no viaja audio, ruta de archivo ni nombre de fichero, y las pistas ocultas del propietario quedan fuera. Un cambio en el origen aparece en la siguiente apertura sin reenviar nada. `DELETE /api/remote-library/shares/{share_id}` revoca el acceso; quitar o bloquear al amigo, o desemparejar la instancia, lo retira también.
+- **Perfil remoto y privacidad**: cada cuenta elige en *Perfil → Perfil remoto* si sus amigos de otras instancias ven su perfil (`POST /api/profile/remote` con `visibility`: `friends` o `private`) y si incluye estadísticas (`show_stats`). El perfil se pide por un endpoint firmado (`POST /api/federation/profiles`), exige una amistad remota aceptada y solo devuelve nombre, usuario y, cuando el dueño lo activa, recuentos de pistas visibles, playlists y lo compartido con ese amigo; nunca títulos, playlists, rutas ni audio. La instancia receptora no guarda nada: `GET /api/friends/remote/{id}/profile` pregunta al origen cada vez, así que pasar a privado surte efecto de inmediato. En *Amigos* cada amigo remoto tiene **Ver perfil**.
+- **Canciones y álbumes sueltos**: desde una pista (biblioteca, artista o álbum) o una tarjeta de álbum, *Compartir* la envía a un amigo de otra instancia (`POST /api/remote-item-shares` con `kind`, `track_id` o `album`/`artist` y `handle`). La instancia receptora guarda solo una referencia con sus metadatos y la muestra en *Playlists → Canciones y álbumes de amigos* (`GET /api/remote-items`); al abrirla (`GET /api/remote-items/{id}`) pide la instantánea actual al origen, así que una pista oculta o borrada desaparece sin reenviar nada. La reproducción usa el mismo permiso efímero por pista (`POST /api/remote-items/{id}/tracks/{track_id}/stream-url`) y el navegador tira del audio **directo al origen**. `DELETE /api/remote-item-shares/{share_id}` retira el acceso al momento; quitar o bloquear al amigo, desemparejar la instancia, borrar una pista compartida suelta o la pista de un álbum compartido también corta lo que corresponda. Un álbum se identifica por nombre y artista, igual que lo agrupa la biblioteca.
+- **Audio desde una biblioteca concedida**: escuchar es un permiso aparte de navegar (`allow_audio`, apagado por defecto), así que compartir el catálogo no expone el audio de golpe. El propietario lo activa o lo apaga con `PATCH /api/remote-library/shares/{share_id}` y `{"allow_audio": true|false}`. Con el audio activo, el detalle de la biblioteca tiene play por pista: la instancia receptora pide al origen un permiso efímero (`POST /api/remote-library/{id}/tracks/{track_id}/stream-url`) y el navegador reproduce **directo desde el origen** con `Range`, igual que en una playlist compartida. Cada petición de stream vuelve a comprobar la concesión, el interruptor, la amistad y que la pista siga visible; apagar el audio, revocar el share, ocultar o borrar la pista, bloquear al amigo o desemparejar corta al momento un token ya emitido. No se copia ni se cachea nada en la instancia receptora.
+- **Audio remoto autorizado**: el detalle de una playlist compartida tiene play por pista. La instancia receptora pide al origen, con una petición firmada, un permiso efímero para esa pista (`POST /api/federation/audio/grant`); el origen comprueba el share, el interruptor de audio del share, la amistad aceptada y que la pista siga en la playlist, y devuelve una URL con un token de un solo recurso que caduca a los 120 s (`AURALITH_FEDERATION_AUDIO_GRANT_TTL_SECONDS`). El navegador pide el audio **directo al origen** (`GET /api/federation/audio/{token}`) con `Range`, así que la instancia receptora nunca transporta ni guarda bytes. Solo se guarda el SHA-256 del token, con tope de usos y de filas, y el token se redacta del log de accesos. El propietario puede apagar el audio de un share concreto (`PATCH /api/playlists/{id}/remote-shares/{share_id}` con `{"allow_audio": false}`), y bloquear o quitar al amigo, revocar el share, borrar la playlist o la pista, o desemparejar invalida al momento cualquier permiso ya emitido. El reproductor pide un permiso nuevo una sola vez si el token caduca en pausa o al buscar, y las pistas remotas no entran en favoritos, historial ni en el traspaso entre dispositivos.
+- **Jams federados**: el anfitrión invita a un amigo remoto aceptado a su jam (`POST /api/jams/{code}/federate`) eligiendo una playlist ya compartida con `allow_audio`. La cuenta invitada ve el jam en *Jam*, se une y puede controlar reproducción, buscar y editar la cola. Las operaciones de estado y control son peticiones HMAC firmadas entre las instancias; el navegador no recibe el secreto de emparejamiento. Los tracks, la cola y la reproducción quedan limitados a la playlist compartida, y el audio se sirve con los grants temporales existentes. Los clientes remotos sincronizan el estado por polling firmado cada ~1,8 s; los jams locales siguen usando WebSocket. La amistad aceptada, el emparejamiento y el permiso de audio se vuelven a comprobar, y al revocar cualquiera el acceso remoto termina.
+- **Peticiones firmadas**: HMAC-SHA256 sobre `MÉTODO\nRUTA\nTIMESTAMP\nNONCE\nSHA256(cuerpo)`, con las cabeceras `X-Auralith-Instance`, `X-Auralith-Timestamp`, `X-Auralith-Nonce` y `X-Auralith-Signature`.
+- **Anti-replay**: el receptor guarda cada nonce aceptado durante el doble de la ventana de reloj (±300 s) y rechaza repetirlo; las marcas de tiempo fuera de esa ventana también se rechazan. La tabla se poda sola.
+- **Límites**: 60 peticiones firmadas por minuto y por instancia (`AURALITH_FEDERATION_REQUEST_LIMIT_PER_MINUTE`); el resto responde 429. Los permisos de audio se emiten como máximo 30 veces por minuto y oyente (`AURALITH_FEDERATION_AUDIO_GRANT_LIMIT_PER_MINUTE`), con 600 peticiones por permiso y 3 permisos vivos por pista y oyente. Las solicitudes esperando aprobación tienen su propia cola (`AURALITH_FEDERATION_MAX_PENDING`, 100, y `AURALITH_FEDERATION_MAX_PENDING_PER_ADDRESS`, 10): cada origen solo reemplaza sus propias solicitudes más antiguas, y ninguna toca a los peers ya aceptados. El tope de peers (`AURALITH_FEDERATION_MAX_INSTANCES`, 100) solo lo llena el propietario al aceptar; si está lleno, hay que quitar uno antes.
+- **Gestión solo para el propietario**: `GET /api/federation` (estado e instancias emparejadas), `POST /api/federation/instances` y `DELETE /api/federation/instances/{instance_id}`. El secreto nunca se devuelve después de crearse.
+
+Firmar una petición desde otra instancia:
+
+```python
+from apps.api.infrastructure.federation import signing
+
+headers = signing.signature_headers(secret, mi_instance_id, "POST", "/api/federation/verify")
+requests.post("https://otra-instancia/api/federation/verify", headers=headers)
+```
+
+**Pruebas de dos instancias**: `tests/test_federation_live.py` levanta dos servidores uvicorn reales en loopback, con bases de datos, almacenamiento e identidades separadas, y prueba emparejamiento simétrico, firmas en ambos sentidos, replay, instancias privadas, desemparejamiento, amigos remotos, playlists remotas de solo lectura (compartir, refrescar, propagar cambios y revocar), bibliotecas remotas (invisibles por defecto, concesión por amigo, metadatos sin copia, pistas ocultas excluidas y revocación por share, bloqueo, eliminación del amigo o desemparejamiento), jams federados (invitación solo a amigos, sincronización firmada, pistas limitadas a la playlist, cola, streaming por grant y revocación) y audio remoto (reproducción con 200/206 sin copia, permisos por pista, caducidad y revocación inmediata por bloqueo, share, `allow_audio` y desemparejado), incluido el audio de una biblioteca concedida (apagado por defecto, activación por el dueño, pistas ocultas fuera y revocación inmediata), canciones o álbumes sueltos (referencia sin copia, reproducción directa desde el origen, pistas ocultas fuera y revocación por share, eliminación del amigo o borrado de la pista: el share suelto se revoca y el álbum compartido sigue sin esa pista) y perfil remoto (visible por defecto sin estadísticas, recuentos con pistas ocultas fuera, privacidad inmediata y acceso denegado sin amistad aceptada, con bloqueo, con una relación desincronizada o desde otra cuenta local). No usa Render ni gasta ancho de banda; `AURALITH_FEDERATION_LIVE=0` lo salta. El permiso para hablar por HTTP con `127.0.0.1` existe solo con `AURALITH_ENV=development`, `AURALITH_FEDERATION_TEST_LOOPBACK=true` y los orígenes exactos en `AURALITH_FEDERATION_TEST_HOSTS`; en producción se sigue exigiendo HTTPS a direcciones públicas.
+
+Ya hay **amigos remotos**, **playlists remotas de solo lectura**, **bibliotecas remotas de solo lectura** y **audio remoto autorizado** entre instancias emparejadas: una playlist se comparte con un amigo, la otra instancia guarda metadatos y sus pistas, el origen manda cambios o revoca el acceso, y el amigo puede reproducir cada pista desde el origen con un permiso efímero. Una biblioteca se concede amigo a amigo y se abre contra el origen; su dueño puede permitir además el audio pista a pista. Una canción o un álbum concreto se puede enviar suelto, con metadatos aquí, audio en el origen y permiso revocable. El perfil remoto es otra decisión del dueño: puede ocultarlo o mostrar solo recuentos, y se consulta al origen en cada apertura.
+
+Las pistas de una **playlist remota** pueden copiarse a las descargas de la instancia receptora cuando el dueño habilita la descarga para esa playlist pública o para un amigo concreto. Se validan como MP3/FLAC y se guardan en el almacenamiento configurado en la instancia receptora; la cuota predeterminada es 1 GiB por cuenta y el límite por archivo es 100 MiB. Se pueden ajustar con `AURALITH_OFFLINE_QUOTA_BYTES` y `AURALITH_OFFLINE_MAX_FILE_BYTES` (este último no puede superar 100 MiB). La copia deja de depender del origen para reproducirse, pero el reproductor sigue necesitando acceso a la instancia receptora: no es una caché local del navegador ni una aplicación móvil offline. Las revocaciones y la retirada del permiso borran copias al recibirse; en una playlist pública, que no mantiene una lista de suscriptores, la limpieza ocurre al actualizar la referencia. Si la instancia receptora está desconectada, la limpieza queda pendiente hasta que pueda recibir la revocación o actualizar la playlist.
+
+Los **jams federados** invitan a un amigo remoto aceptado a una sala local usando una playlist ya compartida con audio permitido. El receptor muestra la invitación en *Jam*; el participante remoto puede controlar reproducción, buscar dentro de esa playlist y editar la cola. Las peticiones firmadas entre instancias validan amistad, invitación y permiso del audio en cada operación; la instancia receptora obtiene el audio con los grants temporales existentes, sin copiarlo. El estado se sincroniza mediante consultas firmadas periódicas (aprox. cada 1,8 s), por lo que puede haber algo más de latencia que en un jam local, que usa WebSocket. Revocar la amistad, el permiso de audio o el emparejamiento corta el acceso al estado y al audio. Estar emparejado nunca da acceso automático a un recurso.
+
+## Subidas: cero confianza
+
+El nombre del archivo y el `Content-Type` que manda el navegador los elige quien sube, así que no deciden nada: solo indican qué estructura tiene que haber dentro. Antes de guardar una canción se comprueba el contenido real (cabecera FLAC, o una cabecera de trama MPEG con bitrate, frecuencia y capa existentes), después Mutagen tiene que reconocer el mismo formato que dice la extensión y con duración mayor que cero, y la portada incrustada pasa por el mismo límite de tamaño que las subidas normales. Un MP3 que solo tiene una etiqueta ID3 y bytes cualesquiera, o un FLAC que en realidad es otra cosa, se rechazan con 400 y no llegan al almacenamiento.
+
+Nada que venga de otra instancia se ejecuta ni se sirve sin comprobarlo: los grants de descarga están ligados a un recurso con permiso explícito, el cliente federado limita el tamaño y no sigue redirecciones, y el audio recibido vuelve a pasar la validación MP3/FLAC antes de guardarse. La recepción y el streaming usan el almacenamiento configurado en la instancia receptora.
+
 Las lecturas siempre prueban el backend que sirvió el archivo la última vez y después los demás, así que da igual dónde esté cada canción: se reproduce igual y un proveedor con la cuota agotada se salta solo.
 
 Cuando el backend sabe firmar URLs (el endpoint S3 de Neon y Supabase Storage saben), `GET /api/tracks/{id}/stream` responde un `302` a una URL temporal del almacén y el navegador descarga el audio directo de Neon o Supabase: este servidor solo devuelve la redirección y no gasta ancho de banda en la reproducción. La firma HMAC del enlace de stream se sigue exigiendo. Si ningún backend puede firmar el archivo (disco local, Google Drive o una cuota agotada), la API lo sirve como antes; `AURALITH_STORAGE_REDIRECTS=false` fuerza siempre ese camino.
@@ -1065,28 +1113,24 @@ Un jam es una sala temporal dentro de la instancia. Cualquier cuenta crea uno, r
 - El reproductor global obedece al jam mientras estás dentro: sus botones de play y siguiente envían la orden a la sala en lugar de reproducir en local.
 - Un jam es invisible hasta unirse: consultar, controlar o encolar sin ser participante devuelve 403.
 
-El código es la única llave, igual que el enlace de una invitación: quien lo tenga puede entrar. Los jams son de una sola instancia; los jams entre instancias distintas quedan para la federación de V2, que necesitará un canal entre servidores y no solo un socket dentro de la misma API.
+En un jam local, quien tiene el código puede entrar. Para invitar a otra instancia, el anfitrión elige un amigo remoto aceptado y una playlist que ya tenga compartida con audio permitido; la otra cuenta recibe una invitación en *Jam*. Los mensajes de estado y control viajan firmados entre los servidores y solo contienen metadatos de esa playlist. El audio usa los grants remotos revocables; la instancia receptora nunca recibe rutas de almacenamiento ni claves de emparejamiento.
 
 ---
 
 # 18. Sistema de amigos — V1.5
 
-Como primera aproximación a las funcionalidades sociales, se podrá implementar un sistema de amigos local.
-
-Los usuarios pertenecerán a la misma instancia.
+El sistema de amigos local está implementado: todos los usuarios pertenecen a la misma instancia y la amistad es opt-in en ambos sentidos.
 
 ## Funcionalidades
 
-- Buscar usuarios de la instancia.
-- Enviar solicitud de amistad.
-- Aceptar solicitud.
-- Rechazar solicitud.
-- Eliminar amigo.
-- Bloquear usuario.
-- Ver perfiles configurados como visibles.
-- Compartir playlists.
+- Enviar solicitud de amistad por nombre de usuario exacto.
+- Aceptar o rechazar una solicitud recibida.
+- Cancelar una solicitud enviada.
+- Eliminar un amigo.
+- Bloquear y desbloquear a otro usuario; mientras está bloqueado no puede enviar solicitudes, y el bloqueo revoca los shares de playlist entre ambos en los dos sentidos e impide que cualquiera de los dos vuelva a compartir playlists con el otro mientras dure.
+- Compartir playlists con amigos, reutilizando los shares con rol de solo lectura o editor que ya existían.
 
-Esta funcionalidad no será un requisito para tener una V1 funcional.
+Ser amigo no da acceso automático a la biblioteca, a las canciones ni a las playlists de nadie: la biblioteca se concede aparte, amigo a amigo, cada playlist se comparte una a una, y todo se puede revocar. La búsqueda de usuarios y los perfiles públicos no están implementados.
 
 ---
 
@@ -1154,7 +1198,7 @@ La seguridad debe proteger la biblioteca sin convertir una instancia pequeña en
 
 ## Seguridad ligera por diseño
 
-> **Política de arquitectura:** Auralith prioriza controles de coste acotado y, en la federación futura, el intercambio de metadatos y el streaming remoto autorizado frente a replicar medios. Los archivos remotos no se descargarán ni almacenarán automáticamente. El antivirus, el sandboxing y el análisis avanzado podrán ser capacidades opcionales para despliegues con recursos adicionales.
+> **Política de arquitectura:** Auralith prioriza controles de coste acotado, el intercambio de metadatos y el streaming autorizado frente a replicar medios. No hay replicación automática: las copias offline son una acción explícita limitada a playlists cuyo dueño permite la descarga y sujetas a cuotas. El antivirus, el sandboxing y el análisis avanzado podrán ser capacidades opcionales para despliegues con recursos adicionales.
 
 Esta política describe el objetivo arquitectónico; **no afirma que la federación o todas las protecciones propuestas ya estén implementadas**. Los controles del MVP se resumen en [SECURITY.md](SECURITY.md).
 
@@ -1174,7 +1218,7 @@ sequenceDiagram
     A-->>P: Audio en streaming, sin réplica permanente en B
 ```
 
-La autorización temporal y el protocolo federado son requisitos de diseño pendientes, no una API disponible hoy. Este enfoque puede reducir almacenamiento, tráfico de ingestión, duplicados, trabajo de escaneo y complejidad de backups. **No elimina el riesgo del audio remoto:** el reproductor y sus decodificadores siguen procesando contenido externo. Se necesitarán formatos permitidos, software actualizado, límites y controles de confianza; el streaming no es una garantía de que el contenido sea seguro.
+La autorización temporal y el protocolo federado ya funcionan en esta primera fase: permisos efímeros por pista y streaming directo desde la instancia que tiene el archivo. Las bibliotecas remotas permiten navegar metadatos sin copiarlos. Las descargas de playlists remotas son opt-in, limitadas y revocables cuando la instancia receptora recibe el cambio. Este enfoque evita la replicación automática, aunque una copia autorizada ocupa almacenamiento y añade tráfico de descarga. **No elimina el riesgo del audio remoto:** el reproductor y sus decodificadores siguen procesando contenido externo. Se necesitarán formatos permitidos, software actualizado, límites y controles de confianza; el streaming no es una garantía de que el contenido sea seguro.
 
 ### Ingestión asíncrona y acotada
 
@@ -1219,7 +1263,7 @@ Límites deseables: concurrencia, duración, memoria y tamaño máximos; reinten
 ### Identidad, autenticación y permisos
 
 - **MVP actual:** contraseñas con Argon2id, cookies de sesión HTTP-only, caducidad de sesión, rate limiting acotado, comprobaciones de origen y permisos de cuenta, según los controles descritos en [SECURITY.md](SECURITY.md).
-- **Federación futura:** autenticación mutua entre instancias, solicitudes firmadas, protección contra repetición, límites de tasa y validación de permisos en cada recurso.
+- **Federación:** autenticación mutua entre instancias, solicitudes firmadas, protección contra repetición, límites de tasa y validación de permisos en cada recurso.
 - La amistad o la existencia de una identidad remota nunca concede por sí sola acceso a una biblioteca.
 - Aplicar mínimo privilegio y denegar por defecto. Verificar los permisos en el servidor, no confiar en IDs ni autorizaciones declaradas por el cliente.
 - No exponer claves de servicio, secretos OAuth ni claves internas al frontend.

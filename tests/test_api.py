@@ -174,6 +174,42 @@ def test_search_and_playlist_track_operations():
     assert client.delete(f"/api/playlists/{playlist_id}/tracks/{track_id}").status_code == 200
 
 
+def test_track_genre_enrichment_is_persisted(monkeypatch):
+    login()
+    key = "test-genre-enrichment.mp3"
+    storage.upload(key, b"genre-enrichment", "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+        owner = db.query(User).filter(User.username == "owner").first()
+        track = Track(
+            user_id=owner.id,
+            title="Genre test",
+            artist="The Test Artist",
+            sha256="genre-enrichment-test",
+            file_name="genre-test.mp3",
+            stored_path=key,
+            mime_type="audio/mpeg",
+        )
+        db.add(track)
+        db.commit()
+        track_id = track.id
+
+    calls = []
+
+    def fake_artist_genre(artist):
+        calls.append(artist)
+        return "indie rock"
+
+    monkeypatch.setattr("apps.api.routers.tracks.artist_genre", fake_artist_genre)
+    response = client.post(f"/api/tracks/{track_id}/enrich-genre")
+    assert response.status_code == 200
+    assert response.json()["updated"] is True
+    assert response.json()["track"]["genre"] == "indie rock"
+    assert calls == ["The Test Artist"]
+    with SessionLocal() as db:
+        assert db.get(Track, track_id).genre == "indie rock"
+
+
 def test_owner_can_create_activate_revoke_and_delete_guest():
     login()
     created = client.post("/api/owner/invitations", json={"display_name": "Invitado prueba"})
@@ -356,6 +392,31 @@ def test_cross_origin_upload_error_has_cors_headers():
     assert response.status_code == 400
     assert response.headers["Access-Control-Allow-Origin"] == origin
     assert response.headers["Access-Control-Allow-Credentials"] == "true"
+
+
+def test_upload_refuses_a_file_that_only_looks_like_mp3():
+    login()
+    # An ID3 tag in front of an executable: exactly what a renamed payload looks like.
+    payload = b"ID3\x04\x00\x00\x00\x00\x00\x0a" + b"MZ\x90\x00" + b"\x00" * 512
+
+    response = client.post(
+        "/api/tracks", files={"file": ("payload.mp3", payload, "audio/mpeg")}
+    )
+
+    assert response.status_code == 400
+
+
+def test_upload_refuses_a_frame_without_real_audio_behind_it():
+    login()
+    # A plausible MPEG frame header is not enough: it has to parse as audio.
+    payload = b"\xff\xfb\x90\x64" + b"\x00" * 512
+
+    response = client.post(
+        "/api/tracks", files={"file": ("empty.mp3", payload, "audio/mpeg")}
+    )
+
+    assert response.status_code == 400
+    assert "audio" in response.json()["detail"].lower()
 
 
 def test_csv_import_matches_tracks_and_adds_only_exact_matches():
@@ -622,7 +683,7 @@ def test_stream_redirects_to_a_signed_storage_url(monkeypatch):
     key = "redirect-stream.mp3"
     storage.upload(key, b"abcdef", "audio/mpeg")
     track_id = _track_for_stream(key, "redirect-stream")
-    import apps.api.routers.tracks as tracks_router
+    import apps.api.media as media_module
 
     class SigningStorage:
         def prefer(self, stored_path, label):
@@ -631,7 +692,9 @@ def test_stream_redirects_to_a_signed_storage_url(monkeypatch):
         def signed_url(self, stored_path, expires_in):
             return f"https://storage.example/{stored_path}?expires={expires_in}"
 
-    monkeypatch.setattr(tracks_router, "storage", SigningStorage())
+    # The stream response moved to the shared media helper so federation audio
+    # can reuse its Range handling.
+    monkeypatch.setattr(media_module, "storage", SigningStorage())
 
     response = client.get(
         f"/api/tracks/{track_id}/stream", follow_redirects=False
@@ -662,9 +725,9 @@ def test_stream_can_keep_streaming_through_the_api(monkeypatch):
     key = "switch-stream.mp3"
     storage.upload(key, b"abcdef", "audio/mpeg")
     track_id = _track_for_stream(key, "switch-stream")
-    import apps.api.routers.tracks as tracks_router
+    import apps.api.media as media_module
 
-    monkeypatch.setattr(tracks_router, "STORAGE_REDIRECTS", False)
+    monkeypatch.setattr(media_module, "STORAGE_REDIRECTS", False)
 
     response = client.get(f"/api/tracks/{track_id}/stream")
 

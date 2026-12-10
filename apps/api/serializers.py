@@ -32,6 +32,12 @@ def user_profile(user: User) -> dict:
         "username": user.username,
         "display_name": getattr(user, "display_name", None) or user.username,
         "role": user.role,
+        "remote_profile_visibility": (
+            getattr(user, "remote_profile_visibility", None) or "friends"
+        ),
+        "remote_profile_stats": bool(
+            getattr(user, "remote_profile_stats", False)
+        ),
         "avatar_url": versioned_image_url(
             "/api/profile/avatar",
             Path(user.avatar_path).stem if getattr(user, "avatar_path", None) else None,

@@ -9,19 +9,20 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile
-from fastapi.responses import RedirectResponse, StreamingResponse
 from mutagen import File as MutagenFile
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from apps.api.core.audio_validation import validate_audio
 from apps.api.core.playlist_import import normalize_isrc
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
+from apps.api.infrastructure.federation import items as item_wire
+from apps.api.infrastructure.musicbrainz import MusicBrainzLookupError, artist_genre
 from apps.api.media import (
     ALLOWED_SUFFIXES,
+    audio_stream_response,
     extract_cover,
     image_response,
-    is_missing_storage_object,
-    iter_storage,
     optimize_image_with_limit,
 )
 from apps.api.models import (
@@ -30,10 +31,11 @@ from apps.api.models import (
     ListeningPlay,
     Playlist,
     PlaylistTrack,
+    RemoteAudioGrant,
     Track,
     User,
 )
-from apps.api.runtime import MEDIA_URL_TTL_SECONDS, STORAGE_REDIRECTS, storage
+from apps.api.runtime import storage
 from apps.api.serializers import track_to_dict
 
 logger = logging.getLogger(__name__)
@@ -52,13 +54,10 @@ async def upload_track(
     content = await file.read(100 * 1024 * 1024 + 1)
     if len(content) > 100 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File exceeds 100 MB")
-    if suffix == ".flac" and not content.startswith(b"fLaC"):
-        raise HTTPException(status_code=400, detail="Invalid FLAC file")
-    if suffix == ".mp3":
-        has_id3 = content.startswith(b"ID3")
-        frame_sync = len(content) >= 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0
-        if not (has_id3 or frame_sync):
-            raise HTTPException(status_code=400, detail="Invalid MP3 file")
+    try:
+        validate_audio(suffix, content)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     digest = hashlib.sha256(content).hexdigest()
     existing = db.scalar(select(Track).where(Track.sha256 == digest))
     if existing:
@@ -80,8 +79,9 @@ async def upload_track(
             detail="Unable to store uploaded audio",
         ) from error
     try:
-        with storage.open(stored_key) as source:
-            audio_bytes = source.read()
+        # Parse the bytes that were validated, not a second copy read back
+        # from storage: nothing unvalidated is ever parsed here.
+        audio_bytes = content
         # Mutagen needs a named file here (BytesIO returns no easy tags), and Windows cannot
         # reopen a NamedTemporaryFile while it is still open, so write, close, then parse.
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as probe:
@@ -90,8 +90,20 @@ async def upload_track(
             # "is not None": a file without ID3 tags is falsy in mutagen but still has a duration.
             tags = MutagenFile(probe.name, easy=True)
             info = tags.info if tags is not None else None
-            duration = int(getattr(info, "length", 0) or 0)
-            metadata = tags.tags if tags is not None and tags.tags else {}
+            # Zero trust: an ID3 header followed by arbitrary bytes parses as nothing,
+            # and such a file must not become a zero-duration track in the library.
+            # A FLAC named .mp3 (or the reverse) is refused too, so the stored
+            # Content-Type always describes the audio that is actually inside.
+            if tags is None or info is None:
+                raise ValueError("Invalid or unreadable audio file")
+            expected = {".mp3": {"EasyMP3", "MP3"}, ".flac": {"EasyFLAC", "FLAC"}}[suffix]
+            if type(tags).__name__ not in expected:
+                raise ValueError("Invalid or unreadable audio file")
+            length = float(getattr(info, "length", 0) or 0)
+            if length <= 0:
+                raise ValueError("Invalid or unreadable audio file")
+            duration = int(length)
+            metadata = tags.tags if tags.tags else {}
             cover = None
             raw_tags = MutagenFile(probe.name)
             if raw_tags is not None:
@@ -175,6 +187,38 @@ def list_tracks(db: Annotated[Session, Depends(db_session)], user: Annotated[Use
     tracks = db.scalars(statement.order_by(Track.created_at.desc()))
     return [track_to_dict(track, user) for track in tracks]
 
+
+@router.post("/api/tracks/{track_id}/enrich-genre")
+def enrich_track_genre(
+    track_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    track = db.get(Track, track_id)
+    if not track or is_track_hidden(db, user, track_id):
+        raise HTTPException(status_code=404, detail="Track not found")
+    if track.genre:
+        return {"updated": False, "found": True, "track": track_to_dict(track, user)}
+    if not track.artist:
+        return {"updated": False, "found": False, "track": track_to_dict(track, user)}
+
+    try:
+        genre = artist_genre(track.artist)
+    except MusicBrainzLookupError as error:
+        logger.warning("MusicBrainz genre lookup failed for track %s", track.id)
+        raise HTTPException(status_code=502, detail="MusicBrainz lookup unavailable") from error
+
+    if genre:
+        track.genre = genre
+        db.commit()
+        db.refresh(track)
+    return {
+        "updated": bool(genre),
+        "found": bool(genre),
+        "track": track_to_dict(track, user),
+    }
+
+
 @router.get("/api/tracks/{track_id}/cover")
 async def track_cover(
     track_id: int,
@@ -232,77 +276,10 @@ def stream_track(
     track = db.scalar(select(Track).where(Track.id == track_id))
     if not track or is_track_hidden(db, user, track_id):
         raise HTTPException(status_code=404, detail="Track not found")
-    stored_path = track.stored_path
-    mime_type = track.mime_type
-    # Ask the backend the file was stored on first: without the hint a song kept
-    # on the second quota costs a failed request on the first one every time.
-    hint = getattr(storage, "prefer", None)
-    if callable(hint):
-        hint(stored_path, track.storage_provider)
-    # A backend that can sign a URL serves the audio straight to the browser, so
-    # this server only answers the redirect instead of carrying every byte.
-    if STORAGE_REDIRECTS:
-        sign = getattr(storage, "signed_url", None)
-        if callable(sign):
-            direct = sign(stored_path, MEDIA_URL_TTL_SECONDS)
-            if direct:
-                db.close()
-                return RedirectResponse(
-                    direct,
-                    status_code=302,
-                    # Never cache the redirect: it carries a URL that expires.
-                    headers={"Cache-Control": "no-store"},
-                )
     # Return the pooled connection before streaming: the response body can last
     # for minutes and must not keep a database connection checked out.
     db.close()
-    try:
-        size = storage.size(stored_path)
-    except Exception as error:
-        if is_missing_storage_object(error):
-            raise HTTPException(status_code=404, detail="Audio file missing") from error
-        logger.warning("Unable to read audio object %s: %s", stored_path, error)
-        raise HTTPException(status_code=503, detail="Audio temporarily unavailable") from error
-    start, end = 0, size - 1
-    status = 200
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
-        "Content-Type": mime_type,
-    }
-    if range_header:
-        try:
-            range_unit, range_value = range_header.replace(" ", "").split("=", 1)
-            if range_unit != "bytes":
-                raise ValueError
-            start_text, end_text = range_value.split("-", 1)
-            if start_text:
-                start = int(start_text)
-                end = int(end_text) if end_text else size - 1
-                if start < 0:
-                    raise ValueError
-            else:
-                if not end_text:
-                    raise ValueError
-                suffix_length = int(end_text)
-                if suffix_length <= 0:
-                    raise ValueError
-                start = max(0, size - suffix_length)
-                end = size - 1
-            if start >= size or end < start:
-                raise ValueError
-            end = min(end, size - 1)
-            status = 206
-            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        except ValueError:
-            raise HTTPException(status_code=416, detail="Invalid Range")
-    headers["Content-Length"] = str(end - start + 1)
-    return StreamingResponse(
-        iter_storage(storage, stored_path, start, end),
-        status_code=status,
-        headers=headers,
-        media_type=mime_type,
-    )
+    return audio_stream_response(track, range_header)
 
 @router.delete("/api/tracks/{track_id}")
 def delete_track(
@@ -337,6 +314,14 @@ def delete_track(
             db.commit()
         return {"ok": True, "hidden": True}
     storage.delete(track.stored_path)
+    # A track shared on its own is revoked before its row goes; album shares
+    # stay and simply lose this track on the next refresh.
+    item_wire.revoke_track_shares(db, track)
+    # A grant points at the track: drop it before the row so a strict database
+    # never refuses the delete on the foreign key.
+    db.execute(
+        delete(RemoteAudioGrant).where(RemoteAudioGrant.track_id == track_id)
+    )
     db.query(PlaylistTrack).filter(PlaylistTrack.track_id == track_id).delete()
     db.query(Favorite).filter(Favorite.track_id == track_id).delete()
     # Listening history rows point at the track, so they go with it.

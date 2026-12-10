@@ -30,3 +30,6 @@ py-modules = []
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-p no:asyncio"
+markers = [
+  "federation_live: starts two loopback Auralith instances for federation end-to-end tests",
+]

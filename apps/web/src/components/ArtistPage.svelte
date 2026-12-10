@@ -12,6 +12,8 @@
   export let onPlayTrack;
   export let onPlayCollection;
   export let onEnqueue;
+  export let onShareTrack = () => {};
+  export let onShareAlbum = () => {};
 
   let openAlbum = initialAlbum;
   let lastInitialAlbum = initialAlbum;
@@ -82,7 +84,7 @@
         <h3>Populares</h3>
         <span>Según tus reproducciones en este dispositivo</span>
       </header>
-      <SongList tracks={popular} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} />
+      <SongList tracks={popular} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} onShare={onShareTrack} />
     </section>
   {/if}
 
@@ -114,6 +116,12 @@
             aria-label={`Reproducir ${album.name}`}
             title={`Reproducir ${album.name}`}
           >▶</button>
+          <button
+            class="album-card-share"
+            onclick={() => onShareAlbum({ album: album.name, artist: artist.name, name: album.name })}
+            aria-label={`Compartir el álbum ${album.name} con un amigo de otra instancia`}
+            title="Compartir con un amigo de otra instancia"
+          >⤴</button>
         </article>
       {/each}
     </div>
@@ -128,7 +136,7 @@
         </div>
         <button class="artist-random" onclick={() => onPlayCollection(openAlbumData.tracks)}>▶ Reproducir álbum</button>
       </header>
-      <SongList tracks={openAlbumData.tracks} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} showAlbum={false} />
+      <SongList tracks={openAlbumData.tracks} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} onShare={onShareTrack} showAlbum={false} />
     </section>
   {/if}
 
@@ -137,6 +145,6 @@
       <h3>Canciones</h3>
       <span>{allSongs.length}</span>
     </header>
-    <SongList tracks={allSongs} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} />
+    <SongList tracks={allSongs} {currentTrack} {isPlaying} {onPlayTrack} {onEnqueue} onShare={onShareTrack} />
   </section>
 </section>

@@ -5,6 +5,8 @@
   export let showDevicesPanel;
   export let playlists;
   export let selectedPlaylistId;
+  export let favoriteSelected = false;
+  export let favoriteCount = 0;
   export let dragOverPlaylistId;
   export let playlistName;
   export let profile;
@@ -16,6 +18,8 @@
   export let onUpload;
   export let onCreatePlaylist;
   export let onSelectPlaylist;
+  export let onOpenFavorites;
+  export let onPlayFavorites;
   export let onPlayPlaylist;
   export let onDragOver;
   export let onDragLeave;
@@ -35,6 +39,7 @@
     <button class="nav-item" class:active={activeView === "stats"} onclick={() => onNavigate("stats")}>▦ <span>Estadísticas</span></button>
     <button class="nav-item" class:active={activeView === "profile"} onclick={() => onNavigate("profile")}>● <span>Perfil</span></button>
     <button class="nav-item" class:active={activeView === "jam"} onclick={() => onNavigate("jam")}>◉ <span>Jam</span></button>
+    <button class="nav-item" class:active={activeView === "offline"} onclick={() => onNavigate("offline")}>⇩ <span>Descargas</span></button>
     <button class="nav-item" class:active={showDevicesPanel} onclick={onToggleDevices}>◫ <span>Dispositivos</span></button>
   </nav>
   <div class="sidebar-library">
@@ -43,8 +48,20 @@
       <label class="icon-upload" title="Subir música">＋<input type="file" multiple accept=".mp3,.flac,audio/mpeg,audio/flac" onchange={onUpload} /></label>
     </div>
     <div class="playlist-create">
-      <input bind:value={playlistName} placeholder="Nueva playlist" />
+      <input bind:value={playlistName} placeholder="Nueva playlist" aria-label="Nueva playlist" />
       <button onclick={onCreatePlaylist} aria-label="Crear playlist">＋</button>
+    </div>
+    <div class="playlist-item" class:selected={favoriteSelected}>
+      <button class="playlist-open" onclick={onOpenFavorites}>
+        <span class="playlist-cover favorite-cover">♥</span>
+        <span><strong>Canciones que me gustan</strong><small>{favoriteCount} canciones · automática</small></span>
+      </button>
+      <button
+        class="playlist-play"
+        onclick={onPlayFavorites}
+        aria-label="Reproducir Canciones que me gustan"
+        title="Reproducir Canciones que me gustan"
+      >▶</button>
     </div>
     {#each playlists.filter((playlist) => !playlist.shared || playlist.saved) as playlist}
       <div

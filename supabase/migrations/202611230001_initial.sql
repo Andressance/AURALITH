@@ -97,6 +97,12 @@ alter table hidden_tracks force row level security;
 revoke all on users, sessions, tracks, playlists, playlist_tracks, favorites, invitations, hidden_tracks
   from anon, authenticated;
 
+-- Tables added by later Alembic migrations (jams, playlist_shares, listening_plays,
+-- instance_settings, federation tables and the rest) are covered by
+-- 202612080001_enable_rls_all_public_tables.sql. The API applies the same policy as
+-- a PostgreSQL migration; rerun the SQL file after adding tables if you manage the
+-- Supabase database by hand.
+
 -- Keep music private. The backend authorizes access and streams objects
 -- itself; no public Supabase Storage policy is created.
 insert into storage.buckets (id, name, public)
