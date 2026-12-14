@@ -49,7 +49,7 @@ The music catalog is shared within an Auralith instance: authenticated guest acc
 - Never expose `SUPABASE_SECRET_KEY`, deprecated `SUPABASE_SERVICE_ROLE_KEY`, or cloud-storage credentials to frontend code.
 - Use a TLS reverse proxy or platform HTTPS endpoint. Put volumetric DDoS protection and edge-level request limits at the hosting provider/CDN; the in-process limiter cannot absorb network floods and is not shared across replicas.
 - Back up the database and music storage.
-- Keep the PostgreSQL RLS migration applied after schema changes. The API applies it at the head of its migrations; a manually managed Supabase database must also run `supabase/migrations/202612080001_enable_rls_all_public_tables.sql`.
+- Keep the PostgreSQL RLS migration applied after schema changes. The API applies it at the head of its migrations; a manually managed Supabase database must also run `supabase/migrations/202612080001_enable_rls_all_public_tables.sql` and `supabase/migrations/202612140001_lock_public_sequences_and_routines.sql`, the second one as `postgres` so it can change `supabase_admin`'s default privileges.
 
 ## Known limitations before public release
 
