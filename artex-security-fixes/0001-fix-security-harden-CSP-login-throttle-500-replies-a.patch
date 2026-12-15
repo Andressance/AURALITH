@@ -1,0 +1,3306 @@
+From f68df23dc1dc373b041ec48915236a798a9e2aac Mon Sep 17 00:00:00 2001
+From: "Buffy (Freebuff)" <noreply@codebuff.com>
+Date: Mon, 14 Dec 2026 18:28:35 +0000
+Subject: [PATCH 1/4] fix(security): harden CSP, login throttle, 500 replies
+ and capture perms
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Close the residual gaps from the security audit: a full CSP for the console
+(script/style/connect/object/base-uri/form-action), a per-account login delay
+that never blocks the operator, generic 500 replies with the detail only in
+the server log (now tagged with method and path), 0600/0700 on archived
+capture blobs, no default database password in .env.example, PATCH in the
+CORS method list, and a hard requirement for https or loopback in the capture
+extension. Build with the patched Go 1.26.12 toolchain (five stdlib
+vulnerabilities reachable from net/http and mime/multipart).
+
+New tests: TestUserThrottle*, TestWriteInternalErr*; the CSP expectation in
+webui_headers_test.go follows the new policy.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ .env.example                  |   3 +-
+ extension/background.js       |  25 ++++-
+ extension/popup.js            |  27 ++++-
+ go.mod                        |   6 ++
+ server/asset_intercept.go     |  10 +-
+ server/assets.go              |  14 +--
+ server/auth.go                |  25 ++++-
+ server/chat_mentions.go       |   2 +-
+ server/chatbridge_api.go      |  10 +-
+ server/chatupload.go          |   6 +-
+ server/commands.go            |  16 +--
+ server/constraints_api.go     |   8 +-
+ server/conversations.go       |  20 ++--
+ server/customtool.go          |  10 +-
+ server/dnslog.go              |   4 +-
+ server/finding_retests.go     |  14 +--
+ server/finding_traffic.go     |   2 +-
+ server/findings_groups.go     |  10 +-
+ server/goals_api.go           |  16 +--
+ server/intercept.go           |  58 +++++------
+ server/internal_err_test.go   |  63 ++++++++++++
+ server/login_limit.go         |  96 ++++++++++++++++++
+ server/login_throttle_test.go |  67 +++++++++++++
+ server/notify_api.go          |  24 ++---
+ server/security_headers.go    |  15 ++-
+ server/server.go              | 184 ++++++++++++++++++----------------
+ server/server_mgmt.go         | 100 +++++++++---------
+ server/sharedbrowser_api.go   |   2 +-
+ server/side_questions.go      |  22 ++--
+ server/sync_scopesentry.go    |   6 +-
+ server/task_archives.go       |   4 +-
+ server/task_credentials.go    |   2 +-
+ server/task_intercept.go      |  10 +-
+ server/traffic_hooks.go       |  30 +++---
+ server/traffic_retention.go   |   2 +-
+ server/traffic_rewrite.go     |  20 ++--
+ server/triggers.go            |   8 +-
+ server/webui_headers_test.go  |  10 +-
+ traffic/archive.go            |   6 +-
+ 39 files changed, 645 insertions(+), 312 deletions(-)
+ create mode 100644 server/internal_err_test.go
+ create mode 100644 server/login_throttle_test.go
+
+diff --git a/.env.example b/.env.example
+index 96737f6..f9c9a5b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -15,7 +15,8 @@ POSTGRES_USER=artex
+ # The server percent-encodes this into the connection URL, so / ? % @ : and
+ # spaces are safe. Quote a value that contains #, and write $$ for a literal $,
+ # because Compose reads this file that way.
+-POSTGRES_PASSWORD=change-me-please
++# Required. No default value on purpose: Compose stops with an error until this is set.
++POSTGRES_PASSWORD=
+ POSTGRES_DB=artex
+ # Shared secret between the panel and artex-runner for the internal execution
+ # API. install.sh and update.sh generate it when empty. For a manual
+diff --git a/extension/background.js b/extension/background.js
+index 7eb9b6d..00b4452 100644
+--- a/extension/background.js
++++ b/extension/background.js
+@@ -35,9 +35,28 @@ async function saveState() {
+   });
+ }
+ 
++// allowedServerUrl returns the normalized URL to talk to, or "" when the value
++// is not safe. The bearer token travels in a header, so plain http would put it
++// on the wire in clear text: http is accepted only for a loopback host.
++function allowedServerUrl(raw) {
++  const v = String(raw || "").trim().replace(/\/+$/, "");
++  if (!v) return "";
++  let u;
++  try {
++    u = new URL(v);
++  } catch {
++    return "";
++  }
++  if (u.protocol === "https:") return v;
++  if (u.protocol !== "http:") return "";
++  const h = u.hostname.toLowerCase();
++  const loopback = h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
++  return loopback ? v : "";
++}
++
+ async function getConfig() {
+   const { serverUrl = "", token = "" } = await chrome.storage.local.get(["serverUrl", "token"]);
+-  return { serverUrl: serverUrl.replace(/\/+$/, ""), token };
++  return { serverUrl: allowedServerUrl(serverUrl), token };
+ }
+ 
+ async function getActiveTabId() {
+@@ -49,7 +68,7 @@ async function start() {
+   if (session.capturing) return { ok: true };
+   const { serverUrl, token } = await getConfig();
+   if (!serverUrl || !token) {
+-    return { ok: false, error: "Set the ARTEX URL and token first." };
++    return { ok: false, error: "Set the ARTEX URL and token first. Plain http is accepted only for localhost." };
+   }
+   const tabId = await getActiveTabId();
+   if (tabId == null) return { ok: false, error: "No active tab." };
+@@ -141,7 +160,7 @@ async function flush() {
+   if (session.queue.length === 0) return;
+   const { serverUrl, token } = await getConfig();
+   if (!serverUrl || !token) {
+-    session.lastError = "missing server URL or token";
++    session.lastError = "missing or unsafe server URL (http is accepted only for localhost), or missing token";
+     await saveState();
+     return;
+   }
+diff --git a/extension/popup.js b/extension/popup.js
+index 8fa327f..0839c68 100644
+--- a/extension/popup.js
++++ b/extension/popup.js
+@@ -12,11 +12,36 @@ async function refreshState() {
+   $("error").textContent = st.capturing ? "" : (st.lastError || "");
+ }
+ 
++// checkServerUrl mirrors allowedServerUrl in background.js: https anywhere, http
++// only for a loopback host, because the bearer token must not cross a network in
++// clear text.
++function checkServerUrl(raw) {
++  const v = String(raw || "").trim().replace(/\/+$/, "");
++  if (!v) return "Enter the ARTEX URL.";
++  let u;
++  try {
++    u = new URL(v);
++  } catch {
++    return "Not a valid URL.";
++  }
++  if (u.protocol === "https:") return "";
++  if (u.protocol !== "http:") return "Use https:// (or http:// only for localhost).";
++  const h = u.hostname.toLowerCase();
++  const loopback = h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]" || h.endsWith(".localhost");
++  return loopback ? "" : "Plain http is accepted only for localhost; use https:// here.";
++}
++
+ $("save").addEventListener("click", async () => {
++  const problem = checkServerUrl($("serverUrl").value);
++  if (problem) {
++    $("error").textContent = problem;
++    return;
++  }
+   await chrome.storage.local.set({
+-    serverUrl: $("serverUrl").value.trim(),
++    serverUrl: $("serverUrl").value.trim().replace(/\/+$/, ""),
+     token: $("token").value.trim(),
+   });
++  $("error").textContent = "";
+   $("save").textContent = "Saved ✓";
+   setTimeout(() => ($("save").textContent = "Save settings"), 1200);
+ });
+diff --git a/go.mod b/go.mod
+index af3cbc0..98e66fa 100644
+--- a/go.mod
++++ b/go.mod
+@@ -2,6 +2,12 @@ module github.com/Autumn-27/artex
+ 
+ go 1.26.11
+ 
++// 1.26.12 fixes five standard-library vulnerabilities reachable from net/http
++// and mime/multipart (GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051,
++// GO-2026-7052). The Dockerfiles already build with 1.26.12; this makes a
++// local `go build` do the same instead of the 1.26.11 minimum.
++toolchain go1.26.12
++
+ require (
+ 	github.com/Autumn-27/norma v0.4.11
+ 	github.com/andybalholm/brotli v1.3.0
+diff --git a/server/asset_intercept.go b/server/asset_intercept.go
+index 7a9bfa1..7dff8e7 100644
+--- a/server/asset_intercept.go
++++ b/server/asset_intercept.go
+@@ -21,7 +21,7 @@ func (s *Server) assetInterceptListRules(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	rules, err := pg.ListAssetInterceptRules()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if rules == nil {
+@@ -46,7 +46,7 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
+ 	}
+ 	rule, err := pg.CreateAssetInterceptRule(req.Kind, req.Pattern, req.Note, req.Enabled)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, rule)
+@@ -73,7 +73,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
+ 	}
+ 	rule, err := pg.UpdateAssetInterceptRule(id, req.Kind, req.Pattern, req.Note, req.Enabled)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, rule)
+@@ -90,7 +90,7 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
+ 		return
+ 	}
+ 	if err := pg.DeleteAssetInterceptRule(id); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": id})
+@@ -114,7 +114,7 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
+ 		return
+ 	}
+ 	if err := pg.ToggleAssetInterceptRule(id, req.Enabled); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+diff --git a/server/assets.go b/server/assets.go
+index 4709c65..77ff5d2 100644
+--- a/server/assets.go
++++ b/server/assets.go
+@@ -109,7 +109,7 @@ func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	companies, err := cs.ListCompanies()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, companies)
+@@ -187,7 +187,7 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	c, err := cs.GetCompany(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if c == nil {
+@@ -196,7 +196,7 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	scope, err := cs.GetScope(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"company": c, "scope": scope})
+@@ -313,7 +313,7 @@ func (s *Server) deleteCompany(w http.ResponseWriter, r *http.Request) {
+ 			writeErr(w, http.StatusNotFound, "company not found")
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": 1, "assets_deleted": assetsDeleted})
+@@ -330,7 +330,7 @@ func (s *Server) reattribute(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := cs.RecomputeAttribution(); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -439,7 +439,7 @@ func (s *Server) assetCounts(w http.ResponseWriter, r *http.Request) {
+ 		counts, err = as.CountsByType()
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, counts)
+@@ -468,7 +468,7 @@ func (s *Server) deleteAssets(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	deleted, err := as.DeleteByIDs(req.IDs)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": deleted})
+diff --git a/server/auth.go b/server/auth.go
+index af4e144..9694ced 100644
+--- a/server/auth.go
++++ b/server/auth.go
+@@ -1205,8 +1205,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+ 		writeErr(w, 503, errDataSourceUnavailable)
+ 		return
+ 	}
++	name := strings.TrimSpace(req.Username)
+ 	var u *db.User
+-	if name := strings.TrimSpace(req.Username); possibleUsername(name) {
++	if possibleUsername(name) {
+ 		var err error
+ 		if u, err = store.GetUserByUsername(name); err != nil {
+ 			logSessionStoreError("user lookup", err)
+@@ -1214,6 +1215,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 	}
++	// The per-IP limit above cannot slow an attack spread over many addresses,
++	// so a per-account counter adds a growing delay here. It never refuses the
++	// attempt: a correct password is still checked, so this cannot lock the
++	// operator out, only slow a guesser down.
++	if s.loginThrottle != nil {
++		if d := s.loginThrottle.delay(name); d > 0 {
++			select {
++			case <-time.After(d):
++			case <-r.Context().Done():
++				return
++			}
++		}
++	}
+ 	hash := dummyPasswordHash
+ 	if u != nil && u.PasswordHash != "" {
+ 		hash = u.PasswordHash
+@@ -1224,6 +1238,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if u == nil || u.PasswordHash == "" || !match {
++		if s.loginThrottle != nil {
++			s.loginThrottle.failed(name)
++		}
+ 		writeErr(w, 401, "Incorrect username or password")
+ 		return
+ 	}
+@@ -1233,8 +1250,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	// Only a login that gets a token clears the IP's count: a disabled
+-	// account with its right password does not.
++	// account with its right password does not. The account's own failure
++	// count is cleared too.
+ 	s.loginLimit.reset(ip)
++	if s.loginThrottle != nil {
++		s.loginThrottle.reset(name)
++	}
+ 	writeJSON(w, 200, map[string]any{"token": tok})
+ }
+ 
+diff --git a/server/chat_mentions.go b/server/chat_mentions.go
+index 91968af..68031df 100644
+--- a/server/chat_mentions.go
++++ b/server/chat_mentions.go
+@@ -71,7 +71,7 @@ func (s *Server) searchChatMentions(w http.ResponseWriter, r *http.Request) {
+ 			writeErr(w, 400, err.Error())
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, page)
+diff --git a/server/chatbridge_api.go b/server/chatbridge_api.go
+index 8aca272..dd601df 100644
+--- a/server/chatbridge_api.go
++++ b/server/chatbridge_api.go
+@@ -86,7 +86,7 @@ func (s *Server) chatBridgeList(w http.ResponseWriter, r *http.Request) {
+ 	for _, kind := range chatbridge.Kinds() {
+ 		b, err := pg.ChatBridgeByKind(r.Context(), kind)
+ 		if err != nil && !errors.Is(err, db.ErrChatBridgeNotFound) {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		out = append(out, s.chatBridgeDTO(kind, b))
+@@ -112,7 +112,7 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
+ 
+ 	stored, err := pg.ChatBridgeByKind(r.Context(), kind)
+ 	if err != nil && !errors.Is(err, db.ErrChatBridgeNotFound) {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	storedCfg := map[string]any{}
+@@ -163,14 +163,14 @@ func (s *Server) chatBridgeSave(w http.ResponseWriter, r *http.Request) {
+ 
+ 	raw, err := json.Marshal(cfg)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// Update ids are per bot: a new token makes the old cursor meaningless,
+ 	// so it is cleared in the same statement that stores the token.
+ 	saved, err := pg.SaveChatBridge(r.Context(), &db.ChatBridge{Kind: kind, Enabled: enabled, Config: raw, AllowedChats: allowed, AllowedUsers: users, ShareText: share}, secretsChanged(tr, storedCfg, cfg))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.chatBridges.Reload(kind)
+@@ -194,7 +194,7 @@ func (s *Server) chatBridgeTest(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	var cfg map[string]any
+diff --git a/server/chatupload.go b/server/chatupload.go
+index 01b2f4d..a0d23ea 100644
+--- a/server/chatupload.go
++++ b/server/chatupload.go
+@@ -96,7 +96,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	root, err := os.OpenRoot(s.m.dir)
+ 	if err != nil {
+-		writeErr(w, 500, "failed to open workspace root: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	defer root.Close()
+@@ -107,7 +107,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	relDir := filepath.Join(relBase, "uploads")
+ 	if err := ensureRootRealDir(root, relDir, 0o755); err != nil {
+-		writeErr(w, 500, "failed to create directory: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
+@@ -142,7 +142,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		finalName, err := saveRootChatUpload(root, relDir, name, hdr)
+ 		if err != nil {
+-			writeErr(w, 500, "Save failed: "+err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		abs := filepath.Join(base, "uploads", finalName)
+diff --git a/server/commands.go b/server/commands.go
+index aa05427..a9442cc 100644
+--- a/server/commands.go
++++ b/server/commands.go
+@@ -17,7 +17,7 @@ func (s *Server) pgListCommands(w http.ResponseWriter, r *http.Request) {
+ 
+ 	records, total, err := s.m.PG().ListCommands(commandTaskFilter(q.Get("task")), keyword, page, size)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"commands": records, "total": total})
+@@ -35,7 +35,7 @@ func (s *Server) pgToolStats(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	stats, err := pg.ToolStats(commandTaskFilter(q.Get("task")), q.Get("q"))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"stats": stats})
+@@ -65,7 +65,7 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
+ 
+ 	records, total, err := s.m.PG().ListLLMRecords(model, session, task, page, size)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"records": records, "total": total})
+@@ -88,7 +88,7 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	models, err := pg.TokenByModel(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"models": models})
+@@ -107,12 +107,12 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
+ 	days := atoiDefault(r.URL.Query().Get("days"), 365)
+ 	byProfile, err := pg.UsageByProfile()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	daily, err := pg.UsageDaily(days)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
+@@ -123,7 +123,7 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
+ func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
+ 	tasks, err := s.m.PG().LLMTasks()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"tasks": tasks})
+@@ -139,7 +139,7 @@ func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := s.m.PG().DeleteLLMRecords(task)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": n})
+diff --git a/server/constraints_api.go b/server/constraints_api.go
+index d717fa0..7da5444 100644
+--- a/server/constraints_api.go
++++ b/server/constraints_api.go
+@@ -39,7 +39,7 @@ func (s *Server) listConstraints(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rows, err := t.Store.ListConstraints()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"constraints": constraintDTOs(rows)})
+@@ -78,7 +78,7 @@ func (s *Server) addConstraint(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	id, err := t.Store.AddConstraint(kind, text, "human")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(id, 10), Kind: kind, Text: text, Origin: "human"})
+@@ -121,7 +121,7 @@ func (s *Server) editConstraint(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := t.Store.UpdateConstraint(cid, kind, text); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, ConstraintDTO{ID: strconv.FormatInt(cid, 10), Kind: kind, Text: text})
+@@ -146,7 +146,7 @@ func (s *Server) deleteConstraint(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := t.Store.DeleteConstraint(cid); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]bool{"ok": true})
+diff --git a/server/conversations.go b/server/conversations.go
+index 4def145..aeb2231 100644
+--- a/server/conversations.go
++++ b/server/conversations.go
+@@ -59,7 +59,7 @@ func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	cs, err := pg.ListConversations()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	items := make([]conversationListItem, 0, len(cs))
+@@ -96,7 +96,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	a, err := pg.GetAgentByKey(req.AgentKey)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if a == nil {
+@@ -119,7 +119,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	c, err := pg.CreateConversationGated(req.AgentKey, title, req.LLMProfileID, req.TargetGate)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, c)
+@@ -143,7 +143,7 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 	if err := pg.UpdateConversationProfile(c.ID, req.LLMProfileID); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -162,7 +162,7 @@ func (s *Server) convByID(w http.ResponseWriter, r *http.Request) (*db.DB, *db.C
+ 	}
+ 	c, err := pg.GetConversation(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return nil, nil, false
+ 	}
+ 	if c == nil {
+@@ -203,7 +203,7 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	updated, err := pg.UpdateConversation(c.ID, db.ConversationPatch{Title: req.Title, Pinned: req.Pinned, TargetGate: req.TargetGate})
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if updated == nil {
+@@ -221,7 +221,7 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
+ 	s.cancelConversation(c.ID)
+ 	s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == c.ID })
+ 	if err := pg.DeleteConversation(c.ID); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.removeConversationSpill(c.ID)
+@@ -334,7 +334,7 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request)
+ 		since, _ := strconv.ParseInt(sv, 10, 64)
+ 		items, cursor, err := pg.ConvActivityList(c.ID, since, 1000)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor, "running": running, "hasMore": false})
+@@ -347,7 +347,7 @@ func (s *Server) pgConversationMessages(w http.ResponseWriter, r *http.Request)
+ 	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+ 	items, hasMore, err := pg.ConvActivityPage(c.ID, before, convMessageLimit(q.Get("limit"), 200, 200))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	cursor := before
+@@ -383,7 +383,7 @@ func (s *Server) pgConversationMsgDetail(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	detail, err := pg.ConvActivityDetail(c.ID, seq)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"detail": detail})
+diff --git a/server/customtool.go b/server/customtool.go
+index 723eb9d..30ad892 100644
+--- a/server/customtool.go
++++ b/server/customtool.go
+@@ -90,7 +90,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
+ 		Key: req.Key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
+ 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
+ 	}); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"key": req.Key})
+@@ -104,7 +104,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
+ 	key := r.PathValue("key")
+ 	existing, err := pg.GetTool(key)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if existing == nil || existing.System {
+@@ -132,7 +132,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
+ 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
+ 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
+ 	}); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -145,7 +145,7 @@ func (s *Server) pgDeleteCustomTool(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	key := r.PathValue("key")
+ 	if err := pg.DeleteCustomTool(key); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": key})
+@@ -180,7 +180,7 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
+ 	if req.Key != "" {
+ 		t, err := pg.GetTool(req.Key)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if t != nil && !t.System {
+diff --git a/server/dnslog.go b/server/dnslog.go
+index f9b590a..482b60a 100644
+--- a/server/dnslog.go
++++ b/server/dnslog.go
+@@ -348,7 +348,7 @@ func dnslogPublicConfig(cfg dnslogConfigValue) map[string]any {
+ func (s *Server) getDNSLog(w http.ResponseWriter, r *http.Request) {
+ 	cfg, err := s.dnslogConfig()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, dnslogPublicConfig(cfg))
+@@ -405,7 +405,7 @@ func (s *Server) putDNSLog(w http.ResponseWriter, r *http.Request) {
+ func (s *Server) testDNSLog(w http.ResponseWriter, r *http.Request) {
+ 	cfg, err := s.dnslogConfig()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// A connectivity test uses only the saved service; it never sends a callback.
+diff --git a/server/finding_retests.go b/server/finding_retests.go
+index 6a90291..7c4cf49 100644
+--- a/server/finding_retests.go
++++ b/server/finding_retests.go
+@@ -25,7 +25,7 @@ func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request
+ 	}
+ 	items, err := pg.ListActiveFindingRetests(r.Context())
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"retests": items})
+@@ -43,7 +43,7 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if f == nil {
+@@ -52,7 +52,7 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	items, err := pg.ListFindingRetests(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"retests": items})
+@@ -81,7 +81,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if f == nil {
+@@ -90,7 +90,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if a == nil || !a.Enabled {
+@@ -100,7 +100,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+ 	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+ 		t, err := pg.GetTool(key)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
+@@ -122,7 +122,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if created {
+diff --git a/server/finding_traffic.go b/server/finding_traffic.go
+index b2ee23c..5c1bf2e 100644
+--- a/server/finding_traffic.go
++++ b/server/finding_traffic.go
+@@ -110,7 +110,7 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
+ 	}
+ 	f, err := s.m.pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return 0, false
+ 	}
+ 	if f == nil {
+diff --git a/server/findings_groups.go b/server/findings_groups.go
+index 1f0cc83..1a98be8 100644
+--- a/server/findings_groups.go
++++ b/server/findings_groups.go
+@@ -49,7 +49,7 @@ func findingFilterFromQuery(q url.Values) db.FindingFilter {
+ func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
+ 	tree, err := s.m.pg.BuildFindingAssetTree(findingFilterFromQuery(r.URL.Query()))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, tree)
+@@ -65,7 +65,7 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
+ 	limit := findingPaginationParam(q.Get("limit"), 10, 100)
+ 	groups, total, findingTotal, err := s.m.pg.ListFindingGroups(findingFilterFromQuery(q), page, limit)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// PostgreSQL owns paused/queued persistence. The live engine adds the same
+@@ -124,7 +124,7 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
+ 
+ 	finding, err := s.m.pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if finding == nil {
+@@ -158,7 +158,7 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	queued, err := s.admitTask(t, "resume")
+@@ -166,7 +166,7 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
+ 		if rollbackErr := t.Store.DiscardOpenIntent(intentID); rollbackErr != nil {
+ 			err = errors.Join(err, fmt.Errorf("discard follow-up intent %d: %w", intentID, rollbackErr))
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// The audit row committed atomically with the intent. Publish that exact row;
+diff --git a/server/goals_api.go b/server/goals_api.go
+index 712242b..8b6a23d 100644
+--- a/server/goals_api.go
++++ b/server/goals_api.go
+@@ -51,7 +51,7 @@ func (s *Server) listGoals(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	goals, err := t.Store.ListByKind(db.KindGoal, 10000)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"goals": goalDTOs(goals)})
+@@ -90,7 +90,7 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	id, err := t.Store.AddGoal(payload, "human")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
+@@ -154,7 +154,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		node, err := t.Store.GetNode(gid)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if node == nil || node.Kind != db.KindGoal {
+@@ -176,7 +176,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
+ 				writeErr(w, 409, fmt.Sprintf("only an open goal can be waived (goal is %q)", cur.State))
+ 				return
+ 			}
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		t.NotifyGoalWaived(waivedText, reason) // record an "operator signed off goal" trigger and wake the planner
+@@ -200,7 +200,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	node, err := t.Store.GetNode(gid)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if node == nil || node.Kind != db.KindGoal {
+@@ -221,7 +221,7 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
+ 			writeErr(w, 409, fmt.Sprintf("only an open goal can be edited (goal is %q); a settled goal keeps its sign-off", cur.State))
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	t.NotifyGoalEdited(oldText, text) // record a "human changed the goal from old to new" trigger and wake the planner
+@@ -255,7 +255,7 @@ func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	node, err := t.Store.GetNode(gid)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if node == nil || node.Kind != db.KindGoal {
+@@ -264,7 +264,7 @@ func (s *Server) deleteGoal(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	text := goalDTO(node).Text
+ 	if err := t.Store.DeleteGoal(gid); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	t.NotifyGoalDeleted(text) // record a "human deleted the goal: …" trigger and wake the planner (task not revived)
+diff --git a/server/intercept.go b/server/intercept.go
+index 40356dd..b07d926 100644
+--- a/server/intercept.go
++++ b/server/intercept.go
+@@ -127,7 +127,7 @@ func (s *Server) interceptListRules(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rules, err := pg.ListInterceptRules()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if rules == nil {
+@@ -152,7 +152,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.interceptor.Invalidate()
+@@ -180,7 +180,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.interceptor.Invalidate()
+@@ -198,7 +198,7 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteInterceptRule(id); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.interceptor.Invalidate()
+@@ -223,7 +223,7 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.ToggleInterceptRule(id, req.Enabled); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.interceptor.Invalidate()
+@@ -250,7 +250,7 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	pending, err := pg.ListPendingIntercepts()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	out := make([]interceptPendingDTO, 0, len(pending))
+@@ -272,7 +272,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	p, err := pg.GetInterceptPending(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if p == nil {
+@@ -301,7 +301,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request)
+ 	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+ 		items, err := pg.ListTaskIntercepts(taskID)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if items == nil {
+@@ -313,7 +313,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request)
+ 	page, size := interceptPageParams(q)
+ 	items, total, err := pg.ListTaskInterceptsPage(taskID, page, size, filter)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if items == nil {
+@@ -336,7 +336,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
+ 	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+ 		items, err := pg.ListAllIntercepts(200)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if items == nil {
+@@ -348,7 +348,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
+ 	page, size := interceptPageParams(q)
+ 	items, total, err := pg.ListAllInterceptsPage(page, size, filter)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if items == nil {
+@@ -421,7 +421,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
+ 			writeErr(w, 422, err.Error())
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	resp := map[string]any{"ok": true}
+@@ -515,7 +515,7 @@ func (s *Server) interceptAlwaysAllow(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	p, err := pg.GetInterceptPending(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if p == nil {
+@@ -534,7 +534,7 @@ func (s *Server) interceptAlwaysAllow(w http.ResponseWriter, r *http.Request) {
+ 	pattern, _ := json.Marshal(prefix)
+ 	rules, err := pg.ListInterceptRules()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	for _, rule := range rules {
+@@ -550,7 +550,7 @@ func (s *Server) interceptAlwaysAllow(w http.ResponseWriter, r *http.Request) {
+ 	rule, err := pg.CreateInterceptRule("always-allow: "+strings.Join(prefix, " "), "tool_input", "argv", string(pattern),
+ 		"allow", "", alwaysAllowPriority, true, true, 60, "deny")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.interceptor.Invalidate()
+@@ -575,7 +575,7 @@ func (s *Server) taskPinScope(w http.ResponseWriter, r *http.Request) (db.Target
+ 
+ func (s *Server) taskListTargetPins(w http.ResponseWriter, r *http.Request) {
+ 	if scope, ok := s.taskPinScope(w, r); ok {
+-		s.listTargetPins(w, scope)
++		s.listTargetPins(w, r, scope)
+ 	}
+ }
+ 
+@@ -587,7 +587,7 @@ func (s *Server) taskRevokeTargetPin(w http.ResponseWriter, r *http.Request) {
+ 
+ func (s *Server) convListTargetPins(w http.ResponseWriter, r *http.Request) {
+ 	if _, c, ok := s.convByID(w, r); ok {
+-		s.listTargetPins(w, db.TargetScopeRef{ConversationID: c.ID})
++		s.listTargetPins(w, r, db.TargetScopeRef{ConversationID: c.ID})
+ 	}
+ }
+ 
+@@ -598,14 +598,14 @@ func (s *Server) convRevokeTargetPin(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ // listTargetPins returns every pin of the scope, in any state, newest first.
+-func (s *Server) listTargetPins(w http.ResponseWriter, scope db.TargetScopeRef) {
++func (s *Server) listTargetPins(w http.ResponseWriter, r *http.Request, scope db.TargetScopeRef) {
+ 	pg := s.pg(w)
+ 	if pg == nil {
+ 		return
+ 	}
+ 	pins, err := pg.ListTargetPins(scope)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"pins": pins})
+@@ -625,7 +625,7 @@ func (s *Server) revokeTargetPin(w http.ResponseWriter, r *http.Request, scope d
+ 	}
+ 	pin, err := pg.RevokeTargetPin(scope, pid)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if pin == nil {
+@@ -643,7 +643,7 @@ func (s *Server) revokeTargetPin(w http.ResponseWriter, r *http.Request, scope d
+ func (s *Server) targetGateGetExemptions(w http.ResponseWriter, r *http.Request) {
+ 	list, digest, err := s.m.interceptor.Exemptions()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if list == nil {
+@@ -669,7 +669,7 @@ func (s *Server) targetGateSetExemptions(w http.ResponseWriter, r *http.Request)
+ 			writeErr(w, 400, err.Error())
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"exemptions": list, "digest": digest})
+@@ -684,7 +684,7 @@ func (s *Server) targetGateExemptionHistory(w http.ResponseWriter, r *http.Reque
+ 	}
+ 	changes, err := pg.ListTargetExemptionLog(100)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"changes": changes})
+@@ -697,7 +697,7 @@ func (s *Server) targetGateExemptionHistory(w http.ResponseWriter, r *http.Reque
+ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) {
+ 	tools, err := s.m.interceptor.GetEnabledTools()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"enabled_tools": tools})
+@@ -717,7 +717,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request)
+ 		req.EnabledTools = []string{}
+ 	}
+ 	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -757,7 +757,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
+ 		return
+ 	}
+ 	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -774,7 +774,7 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
+ 	days := atoiDefault(r.URL.Query().Get("days"), 30)
+ 	usage, err := pg.JudgeUsageStats(days)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, usage)
+@@ -851,7 +851,7 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	detail, err := pg.GetInterceptDetail(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if detail == nil {
+@@ -893,7 +893,7 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if target == nil {
+diff --git a/server/internal_err_test.go b/server/internal_err_test.go
+new file mode 100644
+index 0000000..4e11330
+--- /dev/null
++++ b/server/internal_err_test.go
+@@ -0,0 +1,63 @@
++package server
++
++import (
++	"bytes"
++	"errors"
++	"log"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++// TestWriteInternalErr checks the 500 path: the client sees a generic message,
++// never the internal error, and the log carries the operation (method and path)
++// with the detail.
++func TestWriteInternalErr(t *testing.T) {
++	var buf bytes.Buffer
++	prev := log.Writer()
++	log.SetOutput(&buf)
++	defer log.SetOutput(prev)
++
++	rec := httptest.NewRecorder()
++	req := httptest.NewRequest(http.MethodPost, "/api/notify/channels", nil)
++	writeInternalErr(rec, req, errors.New(`duplicate key value violates unique constraint "notification_channels_name_key"`))
++
++	if rec.Code != http.StatusInternalServerError {
++		t.Fatalf("status = %d, want 500", rec.Code)
++	}
++	body := rec.Body.String()
++	if !strings.Contains(body, "internal error") {
++		t.Fatalf("body = %q, want the generic message", body)
++	}
++	for _, leak := range []string{"duplicate key", "notification_channels", "constraint"} {
++		if strings.Contains(body, leak) {
++			t.Fatalf("body leaks %q: %q", leak, body)
++		}
++	}
++	line := buf.String()
++	if !strings.Contains(line, "POST /api/notify/channels") {
++		t.Fatalf("log does not name the operation: %q", line)
++	}
++	if !strings.Contains(line, "duplicate key") {
++		t.Fatalf("log does not keep the detail: %q", line)
++	}
++}
++
++// TestWriteInternalErrNilRequest checks the helper does not panic when a caller
++// has no request to pass.
++func TestWriteInternalErrNilRequest(t *testing.T) {
++	var buf bytes.Buffer
++	prev := log.Writer()
++	log.SetOutput(&buf)
++	defer log.SetOutput(prev)
++
++	rec := httptest.NewRecorder()
++	writeInternalErr(rec, nil, errors.New("boom"))
++	if rec.Code != http.StatusInternalServerError {
++		t.Fatalf("status = %d, want 500", rec.Code)
++	}
++	if !strings.Contains(buf.String(), "boom") {
++		t.Fatalf("log lost the detail: %q", buf.String())
++	}
++}
+diff --git a/server/login_limit.go b/server/login_limit.go
+index 423bfca..3f9be82 100644
+--- a/server/login_limit.go
++++ b/server/login_limit.go
+@@ -136,6 +136,102 @@ func (l *loginLimiter) evictOldest() {
+ 	}
+ }
+ 
++// Per-account login throttle. The IP limiter above cannot slow a distributed
++// attack that comes from many addresses, and a hard per-account lockout would
++// let anyone lock the operator out by failing on purpose. So this layer never
++// blocks an account: past userFreeFails failures inside userFailWindow it adds
++// a growing delay before the password is checked. A correct password is always
++// checked (the delay applies to it too), so a legitimate operator is slowed,
++// never refused.
++const (
++	userFreeFails  = 5                // failures inside the window before any delay
++	userFailWindow = 15 * time.Minute // window the failures are counted in
++	userMaxDelay   = 3 * time.Second  // cap on the added delay
++	userDelayStep  = 250 * time.Millisecond
++	userMaxEntries = 5000
++)
++
++type userEntry struct {
++	fails       int
++	windowStart time.Time
++}
++
++// userThrottle counts failed logins per account name, in memory only.
++type userThrottle struct {
++	mu      sync.Mutex
++	now     func() time.Time
++	entries map[string]*userEntry
++}
++
++func newUserThrottle(now func() time.Time) *userThrottle {
++	return &userThrottle{now: now, entries: map[string]*userEntry{}}
++}
++
++// key normalizes an account name: the login lookup ignores letter case.
++func (t *userThrottle) key(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
++
++// delay reports how long this attempt on name must wait before the password is
++// compared. It never refuses the attempt.
++func (t *userThrottle) delay(name string) time.Duration {
++	k := t.key(name)
++	if k == "" {
++		return 0
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	e := t.entries[k]
++	if e == nil || t.now().Sub(e.windowStart) >= userFailWindow {
++		return 0
++	}
++	if e.fails <= userFreeFails {
++		return 0
++	}
++	d := time.Duration(e.fails-userFreeFails) * userDelayStep
++	if d > userMaxDelay {
++		d = userMaxDelay
++	}
++	return d
++}
++
++// failed records one failed attempt on name.
++func (t *userThrottle) failed(name string) {
++	k := t.key(name)
++	if k == "" {
++		return
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	now := t.now()
++	e := t.entries[k]
++	if e == nil || now.Sub(e.windowStart) >= userFailWindow {
++		if len(t.entries) >= userMaxEntries {
++			t.sweepLocked(now)
++		}
++		e = &userEntry{windowStart: now}
++		t.entries[k] = e
++	}
++	e.fails++
++}
++
++// reset forgets name after a successful login.
++func (t *userThrottle) reset(name string) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	delete(t.entries, t.key(name))
++}
++
++// sweepLocked drops expired entries when the map is full; t.mu is held.
++func (t *userThrottle) sweepLocked(now time.Time) {
++	for k, e := range t.entries {
++		if now.Sub(e.windowStart) >= userFailWindow {
++			delete(t.entries, k)
++		}
++	}
++	if len(t.entries) >= userMaxEntries {
++		t.entries = map[string]*userEntry{}
++	}
++}
++
+ // peerIP is the host part of the TCP peer address.
+ func peerIP(r *http.Request) string {
+ 	host, _, err := net.SplitHostPort(r.RemoteAddr)
+diff --git a/server/login_throttle_test.go b/server/login_throttle_test.go
+new file mode 100644
+index 0000000..378b31b
+--- /dev/null
++++ b/server/login_throttle_test.go
+@@ -0,0 +1,67 @@
++package server
++
++import (
++	"testing"
++	"time"
++)
++
++// TestUserThrottleDelay checks the per-account delay: no delay for the first
++// userFreeFails attempts, a growing delay after them, a cap, and a window that
++// resets the count.
++func TestUserThrottleDelay(t *testing.T) {
++	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	clock := func() time.Time { return now }
++	th := newUserThrottle(clock)
++
++	if d := th.delay("ARTEX"); d != 0 {
++		t.Fatalf("delay before any failure = %v, want 0", d)
++	}
++	for i := 0; i < userFreeFails; i++ {
++		th.failed("ARTEX")
++	}
++	if d := th.delay("Artex"); d != 0 {
++		t.Fatalf("delay after %d failures = %v, want 0 (case-insensitive key)", userFreeFails, d)
++	}
++	th.failed("artex")
++	if d := th.delay("ARTEX"); d != userDelayStep {
++		t.Fatalf("delay after %d failures = %v, want %v", userFreeFails+1, d, userDelayStep)
++	}
++	for i := 0; i < 100; i++ {
++		th.failed("ARTEX")
++	}
++	if d := th.delay("ARTEX"); d != userMaxDelay {
++		t.Fatalf("delay is not capped: %v, want %v", d, userMaxDelay)
++	}
++
++	// A successful login clears the counter.
++	th.reset("ARTEX")
++	if d := th.delay("ARTEX"); d != 0 {
++		t.Fatalf("delay after reset = %v, want 0", d)
++	}
++
++	// Outside the window the old failures do not count.
++	for i := 0; i < userFreeFails+3; i++ {
++		th.failed("ARTEX")
++	}
++	now = now.Add(userFailWindow)
++	if d := th.delay("ARTEX"); d != 0 {
++		t.Fatalf("delay after the window expired = %v, want 0", d)
++	}
++}
++
++// TestUserThrottleNeverBlocks checks that the throttle only ever returns a
++// delay, so a correct password can still be checked: the values must stay
++// bounded and the call must never fail.
++func TestUserThrottleNeverBlocks(t *testing.T) {
++	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
++	th := newUserThrottle(func() time.Time { return now })
++	for i := 0; i < 10000; i++ {
++		th.failed("ARTEX")
++	}
++	if d := th.delay("ARTEX"); d <= 0 || d > userMaxDelay {
++		t.Fatalf("delay = %v, want 0 < d <= %v", d, userMaxDelay)
++	}
++	if d := th.delay(""); d != 0 {
++		t.Fatalf("delay for an empty name = %v, want 0", d)
++	}
++}
+diff --git a/server/notify_api.go b/server/notify_api.go
+index ede3770..2dee57b 100644
+--- a/server/notify_api.go
++++ b/server/notify_api.go
+@@ -134,7 +134,7 @@ func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
+ 	digest, _, _ := pg.GetSetting(settingNotifyDigestMinutes)
+ 	stats, err := pg.NotificationStatsSnapshot(r.Context())
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{
+@@ -156,7 +156,7 @@ func (s *Server) notifyListChannels(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	channels, err := pg.ListNotificationChannels(r.Context())
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	out := make([]notifyChannelDTO, 0, len(channels))
+@@ -257,7 +257,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
+ 
+ 	id, err := pg.SaveNotificationChannel(r.Context(), ch)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"id": id})
+@@ -275,7 +275,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	current, err := pg.NotificationChannelByID(r.Context(), id)
+ 	if err != nil {
+-		notifyChannelLookupErr(w, err)
++		notifyChannelLookupErr(w, r, err)
+ 		return
+ 	}
+ 	var req notifyChannelRequest
+@@ -375,18 +375,18 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
+ 		prev := ch.Enabled
+ 		ch.Enabled = current.Enabled
+ 		if _, err := pg.SaveNotificationChannel(r.Context(), ch); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if err := pg.SetNotificationChannelEnabled(r.Context(), id, *prev); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]any{"id": id})
+ 		return
+ 	}
+ 	if _, err := pg.SaveNotificationChannel(r.Context(), ch); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"id": id})
+@@ -403,7 +403,7 @@ func (s *Server) notifyDeleteChannel(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteNotificationChannel(r.Context(), id); err != nil {
+-		notifyChannelLookupErr(w, err)
++		notifyChannelLookupErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -430,7 +430,7 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ch, err := pg.NotificationChannelByID(r.Context(), id)
+ 	if err != nil {
+-		notifyChannelLookupErr(w, err)
++		notifyChannelLookupErr(w, r, err)
+ 		return
+ 	}
+ 	channel, ok := notify.Get(ch.Kind)
+@@ -505,7 +505,7 @@ func (s *Server) notifyListDeliveries(w http.ResponseWriter, r *http.Request) {
+ 	pageSize := queryInt(r, "page_size", 50)
+ 	items, total, err := pg.ListNotificationDeliveries(r.Context(), f, page, pageSize)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	out := make([]notifyDeliveryDTO, 0, len(items))
+@@ -534,10 +534,10 @@ func (s *Server) notifyRetryDelivery(w http.ResponseWriter, r *http.Request) {
+ 
+ // notifyChannelLookupErr translates "channel does not exist" into 404, all other
+ // errors into 500.
+-func notifyChannelLookupErr(w http.ResponseWriter, err error) {
++func notifyChannelLookupErr(w http.ResponseWriter, r *http.Request, err error) {
+ 	if errors.Is(err, db.ErrNotificationChannelNotFound) {
+ 		writeErr(w, 404, "notification channel does not exist")
+ 		return
+ 	}
+-	writeErr(w, 500, err.Error())
++	writeInternalErr(w, r, err)
+ }
+diff --git a/server/security_headers.go b/server/security_headers.go
+index 452435f..34526c3 100644
+--- a/server/security_headers.go
++++ b/server/security_headers.go
+@@ -20,9 +20,18 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
+ 		h.Set("Referrer-Policy", "same-origin")
+ 		// The API is JSON, but a proxied error page must still not be framed.
+ 		h.Set("X-Frame-Options", "SAMEORIGIN")
+-		// img-src keeps the browser from fetching images off-origin: Markdown from agent
+-		// and target text could otherwise beacon data out with an image URL.
+-		h.Set("Content-Security-Policy", "frame-ancestors 'self'; img-src 'self' data: blob:")
++		// Documents get a full policy, the JSON API the same one (harmless there).
++		// The console is a static Next export whose hydration payload is inline, so
++		// script-src must allow 'unsafe-inline'; everything else stays locked down:
++		// no off-origin script, style, font, frame or connection. img-src keeps the
++		// browser from fetching images off-origin: Markdown from agent and target
++		// text could otherwise beacon data out with an image URL. base-uri and
++		// form-action close the other two ways an injected tag can leave the origin.
++		h.Set("Content-Security-Policy",
++			"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "+
++				"img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; "+
++				"worker-src 'self' blob:; frame-src 'self'; object-src 'none'; base-uri 'none'; "+
++				"form-action 'self'; frame-ancestors 'self'")
+ 		if s.isHTTPS(r) {
+ 			// Ignored by browsers over plain HTTP, so it only takes effect behind
+ 			// the TLS-terminating proxy this deployment is documented to use.
+diff --git a/server/server.go b/server/server.go
+index b5b09b1..9c2b218 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -101,8 +101,9 @@ type Server struct {
+ 	modelDialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+ 	modelRootCAs        *x509.CertPool
+ 
+-	loginLimit     *loginLimiter  // per-IP attempt limit on POST /api/auth/login
+-	pwdLimit       *loginLimiter  // attempt limit on POST /api/auth/change-password (IP + session token)
++	loginLimit     *loginLimiter   // per-IP attempt limit on POST /api/auth/login
++	loginThrottle  *userThrottle   // per-account delay on POST /api/auth/login (never blocks)
++	pwdLimit       *loginLimiter   // attempt limit on POST /api/auth/change-password (IP + session token)
+ 	trustedProxies []netip.Prefix // ARTEX_TRUSTED_PROXIES; see clientIP
+ 
+ 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
+@@ -229,7 +230,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
+ 		profChatAgents: map[int64]*agent.ChatAgent{},
+ 		provByProfile:  map[int64]*provEntry{},
+ 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+-		loginLimit: newLoginLimiter(time.Now), pwdLimit: newLoginLimiter(time.Now)}
++		loginLimit: newLoginLimiter(time.Now), loginThrottle: newUserThrottle(time.Now),
++		pwdLimit: newLoginLimiter(time.Now)}
+ 	s.llmHealth, s.llmHealthSync = newLLMHealthRegistry(ctx, m.pg)
+ 	for _, o := range opts {
+ 		o(s)
+@@ -1556,12 +1558,12 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
+ 	defer s.engine.decInflight(t.ID)
+ 	before, err := t.Store.GetNode(iid)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	reopened, err := t.Store.ReopenIntent(iid)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if !reopened {
+@@ -1573,7 +1575,7 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
+ 		if rollbackErr := restoreRerunIntent(t, before); rollbackErr != nil {
+ 			err = fmt.Errorf("%w; restore intent %d after admission failure: %v", err, iid, rollbackErr)
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	log.Printf("[task] #%s intent #%d reopened (rerun)", t.ID, iid)
+@@ -1595,7 +1597,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
+ 	defer s.engine.decInflight(t.ID)
+ 	intents, err := t.Store.ListByKind(db.KindIntent, 1000000)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	before := make([]*db.Node, 0)
+@@ -1607,7 +1609,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := t.Store.ReopenBlockedIntents()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	queued := false
+@@ -1623,7 +1625,7 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
+ 			if len(rollbackErrors) > 0 {
+ 				err = fmt.Errorf("%w; restore blocked intents after admission failure: %s", err, strings.Join(rollbackErrors, "; "))
+ 			}
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		log.Printf("[task] #%s batch-reopened %d blocked intents", t.ID, n)
+@@ -1712,7 +1714,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
+ 	// overrides that this legacy request cannot express.
+ 	profile, err := s.prepareLegacyLLMProfile(cfg)
+ 	if err != nil {
+-		writeErr(w, 500, "load provider settings failed: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	cfg.Options, cfg.SessionHeaderKey = profile.Options, profile.SessionHeaderKey
+@@ -1725,7 +1727,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
+ 		err = s.m.pg.SetActiveProfile(id)
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, "persist provider failed: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.invalidateProfileAgents()
+@@ -2101,7 +2103,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
+ 			writeErr(w, 400, err.Error())
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+@@ -2544,7 +2546,7 @@ func (s *Server) taskCoverageGraph(w http.ResponseWriter, r *http.Request) {
+ 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+ 	g, err := as.BuildCoverageGraph(taskID, t.ExpID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, g)
+@@ -2565,7 +2567,7 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	refs, err := t.Store.AssetRefsWithSources(assetID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	intents := []CoverageAssetRefDTO{}
+@@ -2600,7 +2602,7 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
+ 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+ 	rows, err := as.ListTaskScopeWithSources(taskID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// The banner needs the same grants the target gate honors, including the
+@@ -2608,7 +2610,7 @@ func (s *Server) taskScopeList(w http.ResponseWriter, r *http.Request) {
+ 	// not task_scope rows, so they cannot be derived from the list above.
+ 	grants, err := s.m.PG().TaskEgressGrants(taskID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if grants == nil {
+@@ -2665,7 +2667,7 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	deleted, err := as.DeleteTaskScope(taskID, scopeID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if !deleted {
+@@ -2708,7 +2710,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
+ 		limit := findingPaginationParam(q.Get("limit"), 20, 200)
+ 		fs, total, err := s.m.pg.ListFindingsPage(findingFilterFromQuery(q), page, limit)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		assets := s.resolveFindingAssets(fs)
+@@ -2726,7 +2728,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := t.Store.ListByKind(db.KindFinding, 200)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+@@ -2745,7 +2747,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
+ 	// the task UI suppress mutation affordances while retaining stable ids.
+ 	sources, err := t.Store.DirectSourceStores()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	for _, source := range sources {
+@@ -2826,7 +2828,7 @@ func (s *Server) findingStats(w http.ResponseWriter, r *http.Request) {
+ 	// company narrows the cards to the sidebar's company, with the list's rule.
+ 	st, err := s.m.pg.FindingStatsForCompany(r.URL.Query().Get("company"))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, st)
+@@ -2842,7 +2844,7 @@ func (s *Server) getFinding(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := s.m.pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if f == nil {
+@@ -2911,13 +2913,13 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
+ 
+ 	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 
+ 	stage, err := os.MkdirTemp("", "artex-finding-export-")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	defer os.RemoveAll(stage)
+@@ -2939,12 +2941,12 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
+ 	case "md-zip":
+ 		path := filepath.Join(stage, "findings.zip")
+ 		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		file, err := os.Open(path)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		defer file.Close()
+@@ -3003,7 +3005,7 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := s.m.pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if f == nil {
+@@ -3022,7 +3024,7 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	nodes, edges, err := t.Store.FindingLineage(*f.NodeID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"nodes": taskNodeDTOs(nodes), "edges": edgeDTOs(edges)})
+@@ -3063,7 +3065,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 		// so it is only logged, not reported to the caller.
+ 		from, found, notified, err := s.m.pg.SetFindingStatusWithNotify(r.Context(), id, *body.Status)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if !found {
+@@ -3081,7 +3083,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		n, err := s.m.pg.SetFindingReportState(id, *body.ReportState)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if n == 0 {
+@@ -3096,7 +3098,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		n, err := s.m.pg.SetFindingSeverity(id, *body.Severity)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if n == 0 {
+@@ -3107,7 +3109,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 	if body.Name != nil {
+ 		n, err := s.m.pg.SetFindingName(id, strings.TrimSpace(*body.Name))
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if n == 0 {
+@@ -3118,7 +3120,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 	if body.VulnClass != nil {
+ 		n, err := s.m.pg.SetFindingVulnClass(id, strings.TrimSpace(*body.VulnClass))
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if n == 0 {
+@@ -3128,7 +3130,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	f, err := s.m.pg.GetFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if f == nil {
+@@ -3167,7 +3169,7 @@ func (s *Server) bulkPatchFindingStatus(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	results, err := s.m.pg.SetFindingStatusesWithNotify(r.Context(), ids, body.Status)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	updated, missing := 0, 0
+@@ -3222,7 +3224,7 @@ func (s *Server) bulkPatchFindingReportState(w http.ResponseWriter, r *http.Requ
+ 	}
+ 	results, err := s.m.pg.SetFindingReportStates(r.Context(), ids, body.ReportState)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	updated, missing := 0, 0
+@@ -3247,7 +3249,7 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := s.m.pg.DeleteFinding(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if n == 0 {
+@@ -3272,7 +3274,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
+ 		in, err := t.Store.ListByKind(db.KindIntent, limit)
+ 		if err != nil {
+ 			log.Printf("[intents] task=%s limit=%d: %v", t.ID, limit, err)
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, taskNodeDTOs(in))
+@@ -3286,12 +3288,12 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
+ 	in, hasMore, err := taskIntentHistoryPage(t.Store, before, limit, false, 0)
+ 	if err != nil {
+ 		log.Printf("[intents] task=%s before=%d limit=%d: %v", t.ID, before, limit, err)
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	sources, err := t.Store.DirectSourceStores()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	for _, source := range sources {
+@@ -3390,17 +3392,17 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	nodes, err := t.Store.Nodes(2000)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	edges, err := t.Store.Edges(5000)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	sources, err := t.Store.DirectSourceStores()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	for _, source := range sources {
+@@ -3448,7 +3450,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	nodes, total, err := t.Store.NodesPage(filter, page, size)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	ids := make([]int64, 0, len(nodes))
+@@ -3459,7 +3461,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	edges, err := t.Store.EdgesTouching(ids)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	neighbourSet := map[int64]bool{}
+@@ -3477,7 +3479,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	neighbours, err := t.Store.NodesByIDs(neighbourIDs)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	refs := make(map[string]TaskNodeDTO, len(neighbours))
+@@ -3557,7 +3559,7 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	if err != nil {
+ 		log.Printf("[activity] task=%s since=%d limit=%d intent=%v: %v", t.ID, since, limit, intentPtr, err)
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"items": activityDTOs(items), "cursor": cursor})
+@@ -3642,7 +3644,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
+ 	if filter.Main && filter.MainSeg == nil { // bare "main" → the current segment
+ 		seg, err := t.Store.CurrentMainSeg()
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		filter.MainSeg = &seg
+@@ -3651,7 +3653,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
+ 	limit := min(atoiDefault(q.Get("limit"), 200), 500) // cap so one request can't pull an unbounded slice
+ 	store, sourceTaskID, err := activitySessionStore(t, filter)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if store == nil {
+@@ -3663,7 +3665,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
+ 	snapshot, err := t.Store.ActivityMaxID()
+ 	if err != nil {
+ 		log.Printf("[activity/history] task=%s session=%s snapshot: %v", t.ID, sess, err)
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	var items []db.Activity
+@@ -3677,7 +3679,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	if err != nil {
+ 		log.Printf("[activity/history] task=%s session=%s before=%d limit=%d: %v", t.ID, sess, before, limit, err)
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if sourceTaskID > 0 {
+@@ -3712,17 +3714,17 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	stats, err := t.Store.TokenStatsByWorker()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	sessions, err := t.Store.TokenStatsBySession()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	total, err := t.Store.TokenTotal() // whole-task total (all agents)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"workers": stats, "sessions": sessions, "total": tokenTotalDTO(total)})
+@@ -3738,7 +3740,7 @@ func (s *Server) tokenDailyStats(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	buckets, err := s.m.pg.TokenDailyAll(days)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if buckets == nil {
+@@ -3757,7 +3759,7 @@ func (s *Server) conversationTokens(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rows, err := s.m.pg.ConversationTokenSummaries()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, rows)
+@@ -4016,7 +4018,7 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
+ 	seq, _ := strconv.ParseInt(r.PathValue("seq"), 10, 64)
+ 	d, err := taskActivityDetail(t, seq)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"detail": d})
+@@ -4043,7 +4045,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
+ 	// follows the sidebar switcher like every other asset-backed view.
+ 	hosts, err := s.companyHosts(int64(atoiDefault(q.Get("company"), 0)))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	pq, err := parseTrafficPageQuery(q)
+@@ -4085,7 +4087,7 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	hosts, err := tr.Hosts()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"hosts": hosts})
+@@ -4109,7 +4111,7 @@ func (s *Server) deleteTraffic(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := tr.DeleteHost(host)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": n})
+@@ -4144,7 +4146,7 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := tr.DeleteHostsExact(hosts)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": n})
+@@ -4163,7 +4165,7 @@ func (s *Server) deleteAllTraffic(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, reclaimed, err := tr.DeleteAll()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": n, "reclaimed": reclaimed})
+@@ -4230,7 +4232,7 @@ func (s *Server) getTrafficStream(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, page)
+@@ -4429,7 +4431,7 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := s.m.pg.SetSetting(settingPythonInterp, p); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"python_interpreter": p})
+@@ -4514,7 +4516,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		if err := s.m.pg.SetSetting(settingNoiseProfile, noise.Name); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		egress.SetProfile(noise)
+@@ -4548,39 +4550,39 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 			return
+ 		}
+ 		if err := s.m.pg.SetSetting(settingTrafficRetentionDays, strconv.Itoa(*req.TrafficRetentionDays)); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.ConstraintsInjectPlanner != nil {
+ 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.ConstraintsInjectWorker != nil {
+ 		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.TriageMinConfidence != nil {
+ 		if err := s.m.pg.SetSetting(settingTriageMinConfidence, strconv.FormatFloat(*req.TriageMinConfidence, 'f', 3, 64)); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		s.applyTriageThreshold()
+ 	}
+ 	if req.TriageProfileID != nil {
+ 		if err := s.m.pg.SetSetting(settingTriageProfile, strconv.FormatInt(*req.TriageProfileID, 10)); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.NoaCompaction != nil {
+ 		// The resolver is read per run; toggling takes effect immediately for runs started afterwards, no applyLLM rebuild needed.
+ 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+@@ -4612,28 +4614,28 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	if req.PythonInterp != nil {
+ 		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.LLMRecord != nil {
+ 		// The recorder reads this flag on every call; toggling takes effect immediately, no applyLLM rebuild needed.
+ 		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	changed := false
+ 	if req.LLMPoolEnabled != nil {
+ 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		changed = true // the provider chain itself changes shape → rebuild
+ 	}
+ 	if req.LLMPoolBindFallback != nil {
+ 		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		changed = true
+@@ -4645,13 +4647,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	if req.AgentTrafficBinding != nil {
+ 		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.TrafficCapture != nil {
+ 		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		changed = true
+@@ -4692,7 +4694,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 			backend = *req.WebSearchBackend
+ 		}
+ 		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.KeenableKey, req.WebSearchProxy); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		changed = true
+@@ -4704,7 +4706,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
+ 		s.cfgMu.Unlock()
+ 		if on {
+ 			if err := s.applyLLM(cfg); err != nil {
+-				writeErr(w, 500, err.Error())
++				writeInternalErr(w, r, err)
+ 				return
+ 			}
+ 		}
+@@ -4888,7 +4890,7 @@ func (s *Server) testGlobalProxy(w http.ResponseWriter, r *http.Request) {
+ 	defer cancel()
+ 	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, globalProxyTestURL, nil)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	start := time.Now()
+@@ -4933,7 +4935,7 @@ func (s *Server) mainSessions(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	list, err := t.Store.ListMainSessions()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	current := 0
+@@ -4958,7 +4960,7 @@ func (s *Server) newMainSession(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	m, err := t.Store.NewMainSession()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"seq": m.Seq, "created_at": rfc3339(m.CreatedAt), "current": m.Seq})
+@@ -5289,7 +5291,7 @@ func cors(next http.Handler) http.Handler {
+ 		}
+ 		if allowed {
+ 			w.Header().Set("Access-Control-Allow-Origin", origin)
+-			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
++			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+ 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Last-Event-ID")
+ 			if r.Method == http.MethodOptions {
+ 				w.WriteHeader(204)
+@@ -5310,6 +5312,20 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
+ 	writeJSON(w, code, map[string]any{"error": msg})
+ }
+ 
++// writeInternalErr answers 500 without echoing the internal error to the API
++// client: driver, SQL and filesystem messages can carry table names, values and
++// absolute paths. The detail goes to the server log with the operation that
++// failed (method and path of the request), so the operator can find it without
++// the status code alone.
++func writeInternalErr(w http.ResponseWriter, r *http.Request, err error) {
++	op := "unknown request"
++	if r != nil {
++		op = r.Method + " " + r.URL.Path
++	}
++	log.Printf("[api] internal error: %s: %v", op, err)
++	writeErr(w, 500, "internal error")
++}
++
+ func atoiDefault(s string, d int) int {
+ 	if n, err := strconv.Atoi(s); err == nil {
+ 		return n
+@@ -5354,7 +5370,7 @@ func (s *Server) extendTaskHandler(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	newTimeout, dlUnix, err := s.m.ExtendTaskTimeout(id, req.Seconds)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if s.engine != nil {
+diff --git a/server/server_mgmt.go b/server/server_mgmt.go
+index 30899fe..c12f55d 100644
+--- a/server/server_mgmt.go
++++ b/server/server_mgmt.go
+@@ -288,7 +288,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
+ 			writeCommittedTaskDelete(w, result, err)
+ 			return
+ 		}
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// Manager has removed the task from the registry, so no new API operation can
+@@ -334,7 +334,7 @@ func (s *Server) pgListAgents(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ags, err := pg.ListAgents()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	dtos := agentDTOs(ags)
+@@ -376,7 +376,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	a, err := pg.CreateAgent(req.Key, req.Name, req.Description)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// starter prompt so the editor shows something editable from the start.
+@@ -407,7 +407,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.UpdateAgentMeta(a.Key, req.Name, req.Description); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -425,7 +425,7 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteAgent(a.Key); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
+@@ -444,7 +444,7 @@ func (s *Server) agentByKey(w http.ResponseWriter, r *http.Request) (*db.DB, *db
+ 	}
+ 	a, err := pg.GetAgentByKey(r.PathValue("key"))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return nil, nil, false
+ 	}
+ 	if a == nil {
+@@ -494,7 +494,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
+ 			}
+ 		}
+ 		if err := pg.SetAgentLLMProfile(a.Key, id); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		profileChanged = true
+@@ -502,26 +502,26 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
+ 	if req.MaxTurns != nil {
+ 		mt := max(*req.MaxTurns, 0)
+ 		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.RunSeconds != nil {
+ 		rs := max(*req.RunSeconds, 0)
+ 		if err := pg.SetAgentRunSeconds(a.Key, rs); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.WebSearch != nil {
+ 		if err := pg.SetAgentWebSearch(a.Key, *req.WebSearch); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+ 	if req.InteractiveShell != nil {
+ 		if err := pg.SetAgentInteractiveShell(a.Key, *req.InteractiveShell); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+@@ -539,7 +539,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
+ 			maxPar = *req.TriggerMaxParallel
+ 		}
+ 		if err := pg.SetAgentTriggerBehavior(a.Key, runMode, mergeMode, maxPar); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+@@ -628,7 +628,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ver, err := pg.SavePrompt(a.ID, body.Template, body.Note, "ui")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"version": ver})
+@@ -648,7 +648,7 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ver, err := pg.ResetPromptToDefault(a.ID, tmpl)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"version": ver})
+@@ -671,13 +671,13 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.SetAgentWrapupPrompt(a.Key, body.Prompt); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if body.MaxTurns != nil {
+ 		n := max(*body.MaxTurns, 0)
+ 		if err := pg.SetAgentWrapupMaxTurns(a.Key, n); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 	}
+@@ -692,11 +692,11 @@ func (s *Server) pgResetWrapup(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.SetAgentWrapupPrompt(a.Key, ""); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if err := pg.SetAgentWrapupMaxTurns(a.Key, 0); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{
+@@ -726,7 +726,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
+ 		turns = max(*body.MaxTurns, 0)
+ 	}
+ 	if err := pg.SetAgentTaskTimeoutWrapup(a.Key, body.Prompt, turns); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -739,7 +739,7 @@ func (s *Server) pgResetTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request
+ 		return
+ 	}
+ 	if err := pg.SetAgentTaskTimeoutWrapup(a.Key, "", 0); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{
+@@ -756,7 +756,7 @@ func (s *Server) pgListPromptVersions(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	vers, err := pg.ListPromptVersions(a.ID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"versions": vers})
+@@ -769,7 +769,7 @@ func (s *Server) pgPromptVars(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	vars, err := pg.PromptVars(a.ID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"variables": withGlobalVars(vars)})
+@@ -824,11 +824,11 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if err := pg.SetAgentSkillVisibility(a.ID, body.Skill); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -843,7 +843,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ts, err := pg.ListTools()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if ts == nil {
+@@ -879,7 +879,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
+ 	key := r.PathValue("key")
+ 	cur, err := pg.GetTool(key)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if cur == nil {
+@@ -898,7 +898,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	agents, _ := json.Marshal(body.Agents)
+ 	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -920,7 +920,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
+ 		schema, _ := json.Marshal(sd.Schema)
+ 		agents, _ := json.Marshal(sd.Agents)
+ 		if err := pg.UpsertToolForce(sd.Key, sd.Desc, schema, agents); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]any{"ok": true})
+@@ -930,7 +930,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
+ 		tool := s.dnslogTool()
+ 		schema, _ := json.Marshal(tool.InputSchema())
+ 		if err := pg.UpsertToolForce(key, tool.Description(), schema, json.RawMessage(`["worker","planner","pentest","assistant"]`)); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]bool{"ok": true})
+@@ -944,7 +944,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		schema, _ := json.Marshal(t.InputSchema())
+ 		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]any{"ok": true})
+@@ -962,7 +962,7 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ms, err := pg.ListMCP()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if ms == nil {
+@@ -1079,7 +1079,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	id, err := pg.SaveMCP(&m)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// On initial add, auto-discover + cache the tool list so the UI shows it right
+@@ -1103,7 +1103,7 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	id, _ := pathInt(r, "id")
+ 	if err := pg.DeleteMCP(id); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": id})
+@@ -1119,7 +1119,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
+ 	id, _ := pathInt(r, "id")
+ 	all, err := pg.ListMCP()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	var target *db.MCPServer
+@@ -1152,7 +1152,7 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
+ 	id, _ := pathInt(r, "id")
+ 	tools, err := pg.MCPToolsDetailed(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if tools == nil {
+@@ -1661,7 +1661,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
+ 	_ = os.MkdirAll(s.skillDir, 0o755)
+ 	tmp, err := os.MkdirTemp(s.skillDir, ".upload-*")
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	defer os.RemoveAll(tmp) // no-op after a successful rename
+@@ -1693,25 +1693,25 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		dst := filepath.Join(tmp, clean)
+ 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		rc, err := f.Open()
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		out, err := os.Create(dst)
+ 		if err != nil {
+ 			rc.Close()
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		n, err := io.Copy(out, io.LimitReader(rc, maxSkillFileBytes+1))
+ 		out.Close()
+ 		rc.Close()
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		total += n
+@@ -1729,7 +1729,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
+ 		_ = os.RemoveAll(skillPath)
+ 	}
+ 	if err := os.Rename(tmp, skillPath); err != nil {
+-		writeErr(w, 500, "installation failed: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
+@@ -1762,7 +1762,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteSkillVisibility(name); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if dirCP.exists {
+@@ -2088,7 +2088,7 @@ func (s *Server) pgResourceVisibility(w http.ResponseWriter, r *http.Request) {
+ 	id, _ := pathInt(r, "id")
+ 	agents, err := pg.ResourceAgents(r.PathValue("kind"), id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"agents": idStrings(agents)})
+@@ -2110,7 +2110,7 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.ToggleVisibility(body.AgentID, body.Kind, body.ResourceID, body.Visible); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -2125,7 +2125,7 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	ps, err := pg.ListProfiles()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOs(ps)})
+@@ -2170,7 +2170,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+ 		var err error
+ 		stored, err = pg.ProfileByID(p.ID)
+ 		if err != nil {
+-			writeErr(w, 500, "load provider settings failed: "+err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		if stored == nil {
+@@ -2303,7 +2303,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	id, err := pg.SaveProfile(&p)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
+@@ -2341,7 +2341,7 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.SetLLMRetryPolicy(pol); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.applyRetryPolicy()
+@@ -2367,7 +2367,7 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
+ 		case errors.Is(err, db.ErrLLMProfileNotFound):
+ 			writeErr(w, 404, err.Error())
+ 		default:
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 		}
+ 		return
+ 	}
+@@ -2413,7 +2413,7 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.SetActiveProfile(body.ID); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	s.invalidateProfileAgents() // active change may affect pinned-task fallbacks
+diff --git a/server/sharedbrowser_api.go b/server/sharedbrowser_api.go
+index 76a3a33..45fed08 100644
+--- a/server/sharedbrowser_api.go
++++ b/server/sharedbrowser_api.go
+@@ -75,7 +75,7 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
+ 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+ 	defer cancel()
+ 	if err := s.browser.Ensure(ctx, scope, proxy, caCertPath, ""); err != nil {
+-		writeErr(w, 500, "start the shared browser: "+err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, s.browser.Status())
+diff --git a/server/side_questions.go b/server/side_questions.go
+index f22d6e9..a78846e 100644
+--- a/server/side_questions.go
++++ b/server/side_questions.go
+@@ -222,7 +222,7 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
+ 	if kind == "conversation" {
+ 		c, err := s.m.pg.GetConversation(id)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return p, false
+ 		}
+ 		if c == nil {
+@@ -239,7 +239,7 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
+ 	}
+ 	pt, err := s.m.pg.GetTask(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return p, false
+ 	}
+ 	if pt == nil || s.engine.IsDeleting(t.ID) {
+@@ -255,7 +255,7 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
+ 		}
+ 		n, err := t.Store.GetNode(iid)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return p, false
+ 		}
+ 		if n == nil || n.Kind != db.KindIntent {
+@@ -299,7 +299,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
+ 		}
+ 		s.side.mu.Unlock()
+ 		if err := s.m.pg.ClearSideHistory(r.Context(), key); err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		writeJSON(w, 200, map[string]bool{"cleared": true})
+@@ -307,14 +307,14 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
+ 	}
+ 	snap, err := s.sideSnapshot(r.Context(), p)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if r.Method == "GET" {
+ 		before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+ 		items, err := s.m.pg.SideHistory(r.Context(), key, before, 21)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		var next int64
+@@ -324,7 +324,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
+ 		}
+ 		current, err := s.m.pg.CurrentSideRequest(r.Context(), key)
+ 		if err != nil {
+-			writeErr(w, 500, err.Error())
++			writeInternalErr(w, r, err)
+ 			return
+ 		}
+ 		var meta any
+@@ -360,7 +360,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
+ 		return
+ 	}
+ 	if existing, err := s.m.pg.ExistingSideRequest(r.Context(), key, in.ClientID); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	} else if existing != nil {
+ 		if existing.Question != in.Question {
+@@ -401,7 +401,7 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
+ 		return
+ 	}
+ 	if err = s.m.pg.SaveSideSnapshot(r.Context(), *snap); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	e, created, err := s.m.pg.StartSideRequest(r.Context(), *snap, in.ClientID, in.Question)
+@@ -511,7 +511,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
+ func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
+ 	e, err := s.m.pg.SideRequest(r.Context(), r.PathValue("requestID"))
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if e == nil {
+@@ -540,7 +540,7 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
+ 	id := r.PathValue("requestID")
+ 	first, err := s.m.pg.SideRequest(r.Context(), id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if first == nil {
+diff --git a/server/sync_scopesentry.go b/server/sync_scopesentry.go
+index 435cd2a..522690f 100644
+--- a/server/sync_scopesentry.go
++++ b/server/sync_scopesentry.go
+@@ -77,7 +77,7 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	m, err := s.findMCPByName(scopeSentryMCPName)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	resp := map[string]any{
+@@ -130,7 +130,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
+ 
+ 	m, err := s.findMCPByName(scopeSentryMCPName)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if m == nil {
+@@ -148,7 +148,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
+ 
+ 	id, err := pg.SaveMCP(m)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	m.ID = id
+diff --git a/server/task_archives.go b/server/task_archives.go
+index 2876af1..79dae16 100644
+--- a/server/task_archives.go
++++ b/server/task_archives.go
+@@ -519,7 +519,7 @@ func (s *Server) listTaskArchives(w http.ResponseWriter, r *http.Request) {
+ 	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+ 	result, err := s.m.pg.ListTaskArchives(r.URL.Query().Get("q"), r.URL.Query().Get("state"), page, size)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, result)
+@@ -533,7 +533,7 @@ func (s *Server) getTaskArchive(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	item, err := s.m.pg.GetTaskArchive(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if item == nil {
+diff --git a/server/task_credentials.go b/server/task_credentials.go
+index 133c795..e444e80 100644
+--- a/server/task_credentials.go
++++ b/server/task_credentials.go
+@@ -48,7 +48,7 @@ func (s *Server) listTaskCredentials(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	list, err := s.m.PG().TaskCredentials(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	out := make([]map[string]any, 0, len(list))
+diff --git a/server/task_intercept.go b/server/task_intercept.go
+index 4635b1b..07f77b2 100644
+--- a/server/task_intercept.go
++++ b/server/task_intercept.go
+@@ -71,7 +71,7 @@ func (s *Server) taskInterceptListRules(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	rules, err := pg.Assets().ListTaskInterceptRules(taskID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	if rules == nil {
+@@ -101,7 +101,7 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	rule, err := pg.Assets().CreateTaskInterceptRule(taskID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, rule)
+@@ -133,7 +133,7 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	rule, err := pg.Assets().UpdateTaskInterceptRule(taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, rule)
+@@ -156,7 +156,7 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
+ 	}
+ 	deleted, err := pg.Assets().DeleteTaskInterceptRule(taskID, ruleID)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": deleted})
+@@ -185,7 +185,7 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
+ 		return
+ 	}
+ 	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+diff --git a/server/traffic_hooks.go b/server/traffic_hooks.go
+index b69abfd..c71b92c 100644
+--- a/server/traffic_hooks.go
++++ b/server/traffic_hooks.go
+@@ -85,14 +85,14 @@ var errTamperHookInvalid = errors.New("invalid tampering hook")
+ 
+ func tamperHookInvalid(err error) error { return fmt.Errorf("%w: %v", errTamperHookInvalid, err) }
+ 
+-func tamperHookWriteErr(w http.ResponseWriter, err error) {
++func tamperHookWriteErr(w http.ResponseWriter, r *http.Request, err error) {
+ 	switch {
+ 	case errors.Is(err, sql.ErrNoRows):
+ 		writeErr(w, 404, "tampering hook not found")
+ 	case errors.Is(err, errTamperHookInvalid), errors.Is(err, db.ErrTrafficTamperHookLimit), errors.Is(err, db.ErrTrafficTamperHookEnabledLimit):
+ 		writeErr(w, 400, err.Error())
+ 	default:
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 	}
+ }
+ 
+@@ -180,7 +180,7 @@ func (s *Server) tamperListHooks(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rows, err := pg.ListTrafficTamperHooks()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	hooks := make([]tamperHookDTO, 0, len(rows))
+@@ -208,7 +208,7 @@ func (s *Server) tamperCreateHook(w http.ResponseWriter, r *http.Request) {
+ 		Matchers: req.Matchers, Source: req.Source, Note: req.Note,
+ 	}
+ 	if err := traffic.ValidateHookDef(def); err != nil {
+-		tamperHookWriteErr(w, tamperHookInvalid(err))
++		tamperHookWriteErr(w, r, tamperHookInvalid(err))
+ 		return
+ 	}
+ 	matchersJSON, _ := json.Marshal(req.Matchers)
+@@ -217,7 +217,7 @@ func (s *Server) tamperCreateHook(w http.ResponseWriter, r *http.Request) {
+ 		Matchers: matchersJSON, Source: req.Source, Note: req.Note,
+ 	})
+ 	if err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadTamperHooks()
+@@ -244,7 +244,7 @@ func (s *Server) tamperUpdateHook(w http.ResponseWriter, r *http.Request) {
+ 		Matchers: req.Matchers, Source: req.Source, Note: req.Note,
+ 	}
+ 	if err := traffic.ValidateHookDef(def); err != nil {
+-		tamperHookWriteErr(w, tamperHookInvalid(err))
++		tamperHookWriteErr(w, r, tamperHookInvalid(err))
+ 		return
+ 	}
+ 	matchersJSON, _ := json.Marshal(req.Matchers)
+@@ -255,7 +255,7 @@ func (s *Server) tamperUpdateHook(w http.ResponseWriter, r *http.Request) {
+ 		}, nil
+ 	})
+ 	if err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadTamperHooks()
+@@ -273,7 +273,7 @@ func (s *Server) tamperDeleteHook(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteTrafficTamperHook(id); err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadTamperHooks()
+@@ -298,12 +298,12 @@ func (s *Server) tamperToggleHook(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.ToggleTrafficTamperHook(id, body.Enabled); err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	row, err := pg.GetTrafficTamperHook(id)
+ 	if err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadTamperHooks()
+@@ -321,12 +321,12 @@ func (s *Server) tamperListHookVersions(w http.ResponseWriter, r *http.Request)
+ 		return
+ 	}
+ 	if _, err := pg.GetTrafficTamperHook(id); err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	vers, err := pg.ListTrafficTamperHookVersions(id)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	out := make([]tamperHookVersionDTO, 0, len(vers))
+@@ -365,7 +365,7 @@ func (s *Server) tamperRollbackHook(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	row, err := pg.RollbackTrafficTamperHook(id, body.Version)
+ 	if err != nil {
+-		tamperHookWriteErr(w, err)
++		tamperHookWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadTamperHooks()
+@@ -386,7 +386,7 @@ func (s *Server) tamperDryRunHook(w http.ResponseWriter, r *http.Request) {
+ 	if req.HookID > 0 {
+ 		row, err := pg.GetTrafficTamperHook(req.HookID)
+ 		if err != nil {
+-			tamperHookWriteErr(w, err)
++			tamperHookWriteErr(w, r, err)
+ 			return
+ 		}
+ 		def, err = decodeTamperHookRow(row)
+@@ -435,7 +435,7 @@ func (s *Server) tamperDryRunHook(w http.ResponseWriter, r *http.Request) {
+ 		Response: rewrite.Response{Status: status, Header: respHdr, Body: []byte(req.Response.Body)},
+ 	}, db.TrafficTraceKey())
+ 	if err != nil {
+-		tamperHookWriteErr(w, tamperHookInvalid(err))
++		tamperHookWriteErr(w, r, tamperHookInvalid(err))
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{
+diff --git a/server/traffic_retention.go b/server/traffic_retention.go
+index 5bf1da4..9b93e7d 100644
+--- a/server/traffic_retention.go
++++ b/server/traffic_retention.go
+@@ -105,7 +105,7 @@ func (s *Server) pruneTrafficRetention(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	n, err := tr.DeleteOlderThan(cutoff)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": n, "days": days})
+diff --git a/server/traffic_rewrite.go b/server/traffic_rewrite.go
+index 05b3510..a1c9037 100644
+--- a/server/traffic_rewrite.go
++++ b/server/traffic_rewrite.go
+@@ -178,14 +178,14 @@ func (m *Manager) reloadRewriteRules() {
+ }
+ 
+ // rewriteWriteErr answers a failed rule write.
+-func rewriteWriteErr(w http.ResponseWriter, err error) {
++func rewriteWriteErr(w http.ResponseWriter, r *http.Request, err error) {
+ 	switch {
+ 	case errors.Is(err, sql.ErrNoRows):
+ 		writeErr(w, 404, "rewrite rule not found")
+ 	case errors.Is(err, errRewriteInvalid), errors.Is(err, db.ErrTrafficRewriteRuleLimit), errors.Is(err, db.ErrTrafficRewriteEnabledLimit):
+ 		writeErr(w, 400, err.Error())
+ 	default:
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 	}
+ }
+ 
+@@ -198,7 +198,7 @@ func (s *Server) rewriteListRules(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	rows, err := pg.ListTrafficRewriteRules()
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	rules := make([]rewriteRuleDTO, 0, len(rows))
+@@ -226,12 +226,12 @@ func (s *Server) rewriteCreateRule(w http.ResponseWriter, r *http.Request) {
+ 		err = rewrite.Validate(rule)
+ 	}
+ 	if err != nil {
+-		rewriteWriteErr(w, rewriteInvalid(err))
++		rewriteWriteErr(w, r, rewriteInvalid(err))
+ 		return
+ 	}
+ 	row, err := pg.CreateTrafficRewriteRule(encodeRewriteRule(rule))
+ 	if err != nil {
+-		rewriteWriteErr(w, err)
++		rewriteWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadRewriteRules()
+@@ -268,7 +268,7 @@ func (s *Server) rewriteUpdateRule(w http.ResponseWriter, r *http.Request) {
+ 		return encodeRewriteRule(rule), nil
+ 	})
+ 	if err != nil {
+-		rewriteWriteErr(w, err)
++		rewriteWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.rewriteErrors.Forget(id)
+@@ -287,7 +287,7 @@ func (s *Server) rewriteDeleteRule(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteTrafficRewriteRule(id); err != nil {
+-		rewriteWriteErr(w, err)
++		rewriteWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.rewriteErrors.Forget(id)
+@@ -316,7 +316,7 @@ func (s *Server) rewriteToggleRule(w http.ResponseWriter, r *http.Request) {
+ 		// A rule saved under older validation rules is checked again before it runs.
+ 		stored, err := pg.GetTrafficRewriteRule(id)
+ 		if err != nil {
+-			rewriteWriteErr(w, err)
++			rewriteWriteErr(w, r, err)
+ 			return
+ 		}
+ 		rule, err := decodeRewriteRule(stored)
+@@ -324,12 +324,12 @@ func (s *Server) rewriteToggleRule(w http.ResponseWriter, r *http.Request) {
+ 			err = rewrite.Validate(rule)
+ 		}
+ 		if err != nil {
+-			rewriteWriteErr(w, rewriteInvalid(err))
++			rewriteWriteErr(w, r, rewriteInvalid(err))
+ 			return
+ 		}
+ 	}
+ 	if err := pg.ToggleTrafficRewriteRule(id, req.Enabled); err != nil {
+-		rewriteWriteErr(w, err)
++		rewriteWriteErr(w, r, err)
+ 		return
+ 	}
+ 	s.m.reloadRewriteRules()
+diff --git a/server/triggers.go b/server/triggers.go
+index 0b60837..c342525 100644
+--- a/server/triggers.go
++++ b/server/triggers.go
+@@ -15,7 +15,7 @@ func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	trs, err := pg.ListTriggersFor(a.Key)
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"triggers": trs})
+@@ -79,7 +79,7 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
+ 		ToolCallMessage: req.ToolCallMessage, TaskCreateMessage: req.TaskCreateMessage, ToolNames: req.ToolNames,
+ 	})
+ 	if err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, tr)
+@@ -114,7 +114,7 @@ func (s *Server) pgUpdateTrigger(w http.ResponseWriter, r *http.Request) {
+ 		GoalMessage: req.GoalMessage, TaskTimeoutMessage: req.TaskTimeoutMessage,
+ 		ToolCallMessage: req.ToolCallMessage, TaskCreateMessage: req.TaskCreateMessage, ToolNames: req.ToolNames,
+ 	}); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"ok": true})
+@@ -131,7 +131,7 @@ func (s *Server) pgDeleteTrigger(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if err := pg.DeleteTrigger(id); err != nil {
+-		writeErr(w, 500, err.Error())
++		writeInternalErr(w, r, err)
+ 		return
+ 	}
+ 	writeJSON(w, 200, map[string]any{"deleted": id})
+diff --git a/server/webui_headers_test.go b/server/webui_headers_test.go
+index 548244a..31dd8b9 100644
+--- a/server/webui_headers_test.go
++++ b/server/webui_headers_test.go
+@@ -8,12 +8,20 @@ import (
+ 	"testing"
+ )
+ 
++// consoleCSP is the policy every response carries, API included. The console is
++// a static Next export whose hydration payload is inline, so script-src must
++// allow 'unsafe-inline'; every other source stays same-origin.
++const consoleCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
++	"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
++	"connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self'; " +
++	"object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
++
+ // sharedHeaders apply to every response, API included.
+ var sharedHeaders = map[string]string{
+ 	"X-Content-Type-Options":  "nosniff",
+ 	"Referrer-Policy":         "same-origin",
+ 	"X-Frame-Options":         "SAMEORIGIN",
+-	"Content-Security-Policy": "frame-ancestors 'self'; img-src 'self' data: blob:",
++	"Content-Security-Policy": consoleCSP,
+ }
+ 
+ // consoleOnlyHeaders must stay off the API: they are document headers.
+diff --git a/traffic/archive.go b/traffic/archive.go
+index 3a0b79d..9eb9142 100644
+--- a/traffic/archive.go
++++ b/traffic/archive.go
+@@ -239,10 +239,12 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
+ 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
+ 		if _, err := os.Stat(destination); os.IsNotExist(err) {
+ 			createdBlobs[destination] = struct{}{}
+-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
++			// Captured traffic holds cookies and Authorization headers; the
++			// archive is as sensitive as the live blob store (0700/0600).
++			if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
+ 				return 0, err
+ 			}
+-			if err := os.WriteFile(destination, data, 0o644); err != nil {
++			if err := os.WriteFile(destination, data, 0o600); err != nil {
+ 				return 0, err
+ 			}
+ 		}
+-- 
+2.43.0
+
