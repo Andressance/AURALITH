@@ -1,0 +1,74 @@
+From 741ba40465cd299068df7afd1bc2488696be8fd1 Mon Sep 17 00:00:00 2001
+From: "Buffy (Freebuff)" <noreply@codebuff.com>
+Date: Tue, 15 Dec 2026 21:02:22 +0000
+Subject: [PATCH 4/4] fix(security): hide the last raw 500 errors in findings,
+ intents and intercept
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Five sites still sent getErr/listErr/sourceErr/nodeErr/edgeErr text to the
+client with a 500. They come from the same store reads as the rest of the
+migration and now go through writeInternalErr. safeFSErr stays as it is:
+it already maps filesystem errors to safe messages.
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>
+---
+ server/intercept.go | 2 +-
+ server/server.go    | 8 ++++----
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/server/intercept.go b/server/intercept.go
+index b07d926..018e60f 100644
+--- a/server/intercept.go
++++ b/server/intercept.go
+@@ -903,7 +903,7 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
+ 		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
+ 			conv, getErr := pg.GetConversation(convID)
+ 			if getErr != nil {
+-				writeErr(w, 500, getErr.Error())
++				writeInternalErr(w, r, getErr)
+ 				return
+ 			}
+ 			if conv == nil {
+diff --git a/server/server.go b/server/server.go
+index 1661836..0a56e10 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -2753,7 +2753,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
+ 	for _, source := range sources {
+ 		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
+ 		if listErr != nil {
+-			writeErr(w, 500, listErr.Error())
++			writeInternalErr(w, r, listErr)
+ 			return
+ 		}
+ 		for _, node := range nodes {
+@@ -3299,7 +3299,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
+ 	for _, source := range sources {
+ 		items, sourceMore, sourceErr := taskIntentHistoryPage(source.Store, before, limit, true, source.Task.TaskID)
+ 		if sourceErr != nil {
+-			writeErr(w, 500, sourceErr.Error())
++			writeInternalErr(w, r, sourceErr)
+ 			return
+ 		}
+ 		in = append(in, items...)
+@@ -3408,12 +3408,12 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
+ 	for _, source := range sources {
+ 		sourceNodes, nodeErr := source.Store.Nodes(2000)
+ 		if nodeErr != nil {
+-			writeErr(w, 500, nodeErr.Error())
++			writeInternalErr(w, r, nodeErr)
+ 			return
+ 		}
+ 		sourceEdges, edgeErr := source.Store.Edges(5000)
+ 		if edgeErr != nil {
+-			writeErr(w, 500, edgeErr.Error())
++			writeInternalErr(w, r, edgeErr)
+ 			return
+ 		}
+ 		sourceNodes, sourceEdges = inheritedGraphSnapshot(sourceNodes, sourceEdges, source.Task.TaskID)
+-- 
+2.43.0
+
