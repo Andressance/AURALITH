@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
+  import { addToQueue, nextQueueIndex } from "./lib/queue.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -2555,17 +2556,7 @@
   }
 
   function getNextQueueIndex() {
-    if (!playbackQueue.length) return -1;
-    if (shuffleMode) {
-      if (playbackQueue.length === 1) return 0;
-      const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-      const candidates = playbackQueue
-        .map((_, index) => index)
-        .filter((index) => index !== currentIndex);
-      return candidates[Math.floor(Math.random() * candidates.length)];
-    }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-    return currentIndex >= 0 ? (currentIndex + 1) % playbackQueue.length : 0;
+    return nextQueueIndex(playbackQueue, currentTrack?.id, { shuffle: shuffleMode });
   }
 
   function playNext() {
@@ -2614,17 +2605,27 @@
     shuffleMode = !shuffleMode;
   }
 
-  function enqueueTrack(track, front = false) {
+  function enqueueTrack(tracksOrTrack, front = false) {
+    const incoming = (Array.isArray(tracksOrTrack) ? tracksOrTrack : [tracksOrTrack]).filter(Boolean);
+    if (!incoming.length) return false;
     if (jamCode) {
-      return jamQueueTrack(track, front);
+      if (incoming.length === 1) return jamQueueTrack(incoming[0], front);
+      // Queue the batch one by one so the server keeps the arrival order.
+      return (async () => {
+        let succeeded = true;
+        for (const track of incoming) {
+          if (!(await jamQueueTrack(track, front))) succeeded = false;
+        }
+        return succeeded;
+      })();
     }
-    if (!front && playbackQueue.some((item) => item.id === track.id)) return false;
-    const others = playbackQueue.filter((item) => item.id !== track.id);
-    const currentIndex = others.findIndex((item) => item.id === currentTrack?.id);
-    if (front && currentIndex >= 0) others.splice(currentIndex + 1, 0, track);
-    else others.push(track);
-    playbackQueue = others;
-    if (!currentTrack) play(track);
+    const { queue, added } = addToQueue(playbackQueue, incoming, {
+      currentTrackId: currentTrack?.id,
+      front
+    });
+    if (!added.length) return false;
+    playbackQueue = queue;
+    if (!currentTrack) play(queue[0]);
     return true;
   }
 
