@@ -1,5 +1,6 @@
 <script>
   import { assetUrl, hideBrokenImage, text } from "../lib/format.js";
+  import { filterPlaylistTracks, foldSearchText } from "../lib/playlistSearch.js";
 
   export let selectedPlaylist;
   export let currentTrack;
@@ -21,6 +22,17 @@
 
   let feedbackKey = "";
   let feedbackTimer;
+  let searchQuery = "";
+  let lastPlaylistId = null;
+
+  // A new playlist starts with an empty search, so one filter never leaks into another list.
+  $: if (selectedPlaylist?.id !== lastPlaylistId) {
+    lastPlaylistId = selectedPlaylist?.id;
+    searchQuery = "";
+  }
+  $: playlistTracks = selectedPlaylist.tracks || [];
+  $: normalizedQuery = foldSearchText(searchQuery);
+  $: filteredTracks = filterPlaylistTracks(playlistTracks, searchQuery);
 
   async function runAction(key, action) {
     const succeeded = await action();
@@ -84,15 +96,48 @@
     </div>
   </div>
 </section>
+{#if playlistTracks.length}
+  <div class="playlist-search" role="search" aria-label="Buscar canciones en esta playlist">
+    <span aria-hidden="true">⌕</span>
+    <input
+      type="search"
+      bind:value={searchQuery}
+      placeholder="Buscar por título, artista o álbum"
+      aria-label="Buscar canciones en esta playlist"
+      autocomplete="off"
+    />
+    {#if searchQuery}
+      <button
+        type="button"
+        class="playlist-search-clear"
+        onclick={() => (searchQuery = "")}
+        aria-label="Limpiar búsqueda"
+        title="Limpiar búsqueda"
+      >×</button>
+    {/if}
+  </div>
+  {#if normalizedQuery}
+    <p class="playlist-search-status" role="status">
+      {filteredTracks.length === 0
+        ? `Sin resultados para «${searchQuery.trim()}»`
+        : `${filteredTracks.length} de ${playlistTracks.length} canciones`}
+    </p>
+  {/if}
+{/if}
 <section class="track-list playlist-tracks">
-  {#each selectedPlaylist.tracks as track, index}
+  {#if normalizedQuery && !filteredTracks.length}
+    <p class="playlist-search-empty">
+      Sin resultados para «{searchQuery.trim()}». Prueba con otro título, artista o álbum.
+    </p>
+  {:else}
+  {#each filteredTracks as track (track.id)}
     <article
       class:playing={currentTrack?.id === track.id}
       draggable="true"
       ondragstart={(event) => onDragStart(event, track.id)}
       ondragend={onDragEnd}
     >
-      <span class="track-index">{index + 1}</span>
+      <span class="track-index">{playlistTracks.indexOf(track) + 1}</span>
       <button class="track-play" onclick={() => onPlayTrack(track)}>{currentTrack?.id === track.id && isPlaying ? "Ⅱ" : "▶"}</button>
       <div>
         <strong>{text(track.title, "Canción sin título")}</strong>
@@ -114,4 +159,5 @@
       {/if}
     </article>
   {/each}
+  {/if}
 </section>
