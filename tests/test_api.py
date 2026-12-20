@@ -1415,3 +1415,58 @@ def test_listening_history_export_and_retention():
     assert anonymous.delete(
         "/api/stats/plays", params={"everything": "true"}
     ).status_code == 401
+
+
+def test_track_lyrics_reads_embedded_tags():
+    login()
+    from mutagen.id3 import ID3, USLT
+
+    frames = (b"\xff\xfb\x90\x64" + b"\x00" * 413) * 4
+    buffer = BytesIO()
+    tags = ID3()
+    tags.add(USLT(encoding=3, lang="spa", desc="", text="Una letra\ncon dos líneas"))
+    tags.save(buffer)
+    key = "lyrics-track.mp3"
+    storage.upload(key, buffer.getvalue() + frames, "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+
+        owner = db.query(User).filter(User.username == "owner").first()
+        track = Track(
+            user_id=owner.id,
+            title="Lyrics test",
+            sha256="lyrics-test",
+            file_name="lyrics.mp3",
+            stored_path=key,
+            mime_type="audio/mpeg",
+        )
+        db.add(track)
+        db.commit()
+        track_id = track.id
+
+    response = client.get(f"/api/tracks/{track_id}/lyrics")
+    assert response.status_code == 200
+    assert response.json() == {"lyrics": "Una letra\ncon dos líneas"}
+
+    # A track whose file has no tags answers with no lyrics instead of failing.
+    plain_key = "no-lyrics-track.mp3"
+    storage.upload(plain_key, b"plain audio bytes", "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+
+        owner = db.query(User).filter(User.username == "owner").first()
+        plain = Track(
+            user_id=owner.id,
+            title="No lyrics",
+            sha256="no-lyrics-test",
+            file_name="plain.mp3",
+            stored_path=plain_key,
+            mime_type="audio/mpeg",
+        )
+        db.add(plain)
+        db.commit()
+        plain_id = plain.id
+    assert client.get(f"/api/tracks/{plain_id}/lyrics").json() == {"lyrics": None}
+
+    assert client.get("/api/tracks/999999/lyrics").status_code == 404
+    assert TestClient(app).get(f"/api/tracks/{track_id}/lyrics").status_code == 401

@@ -131,6 +131,9 @@
   let showQueuePanel = false;
   let resumeState = null;
   let persistTimer = null;
+  let lyricsText = null;
+  let lyricsState = "idle";
+  let lyricsTrackId = null;
   // Save once per five seconds of playback instead of on every timeupdate.
   $: playbackProgressBucket = Math.floor(progress / 5);
   $: if (authenticated && currentTrack) {
@@ -179,6 +182,31 @@
     confirmRequest = null;
     request?.resolve(result);
   }
+
+  async function loadLyricsFor(track) {
+    if (!track || track.id == null || track.remote || track.offline) {
+      lyricsTrackId = track?.id ?? null;
+      lyricsText = null;
+      lyricsState = "unavailable";
+      return;
+    }
+    if (lyricsTrackId === track.id && lyricsState !== "idle") return;
+    lyricsTrackId = track.id;
+    lyricsState = "loading";
+    lyricsText = null;
+    try {
+      const result = await api(`/api/tracks/${track.id}/lyrics`);
+      if (lyricsTrackId !== track.id) return;
+      lyricsText = result?.lyrics || null;
+      lyricsState = lyricsText ? "ready" : "empty";
+    } catch {
+      if (lyricsTrackId !== track.id) return;
+      lyricsText = null;
+      lyricsState = "error";
+    }
+  }
+
+  $: if (nowPlayingOpen && currentTrack) loadLyricsFor(currentTrack);
 
   function playerStorage() {
     try {
@@ -3674,6 +3702,8 @@
         onToggleQueue={() => showQueuePanel = !showQueuePanel}
         onToggleFavorite={toggleCurrentFavorite}
         onOpenArtist={() => openArtist(artistName(currentTrack))}
+        lyrics={lyricsText}
+        {lyricsState}
       />
     {/if}
     {#if showQueuePanel}

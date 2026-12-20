@@ -3852,6 +3852,40 @@ body { background: var(--bg); }
   .playlist-search-empty { padding: 22px 12px; font-size: 13px; }
 }
 
+/* Lyrics ------------------------------------------------------------------ */
+.np-lyrics {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(14, 11, 22, 0.78);
+  text-align: center;
+}
+.np-lyrics-text {
+  margin: 0;
+  white-space: pre-line;
+  color: var(--ink);
+  font-size: clamp(17px, 4.6vw, 22px);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.np-lyrics-note { margin: 12px 0; color: var(--ink-soft); font-size: 14px; }
+.np-lyric-toggle {
+  min-height: 44px;
+  min-width: 64px;
+  padding: 0 16px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 800;
+}
+.np-lyric-toggle.active, .np-lyric-toggle:hover { border-color: var(--brand-400); background: rgba(181, 138, 255, 0.16); }
+
 /* Continue listening ------------------------------------------------------ */
 .continue-listening {
   display: flex;

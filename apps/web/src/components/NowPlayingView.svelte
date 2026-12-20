@@ -24,6 +24,16 @@
   export let onOpenArtist;
   // Remote tracks are not favorites on this instance.
   export let canFavorite = true;
+  export let lyrics = null;
+  export let lyricsState = "idle";
+
+  let showLyrics = false;
+  let lastTrackId = null;
+  // Close the lyrics when the track changes so they never show the wrong song.
+  $: if (currentTrack?.id !== lastTrackId) {
+    lastTrackId = currentTrack?.id ?? null;
+    showLyrics = false;
+  }
 
   let dragOffset = 0;
   let dragStart = null;
@@ -139,13 +149,15 @@
     </header>
 
     <section class="np-stage">
-      <div class="np-cover">
-        {#if currentTrack?.cover_url}
-          <img src={assetUrl(currentTrack.cover_url)} alt={`Portada de ${album}`} onerror={hideBrokenImage} />
-        {:else}
-          <span>♫</span>
-        {/if}
-      </div>
+      {#if !showLyrics}
+        <div class="np-cover">
+          {#if currentTrack?.cover_url}
+            <img src={assetUrl(currentTrack.cover_url)} alt={`Portada de ${album}`} onerror={hideBrokenImage} />
+          {:else}
+            <span>♫</span>
+          {/if}
+        </div>
+      {/if}
 
       <div class="np-meta">
         <div class="np-titles">
@@ -163,6 +175,20 @@
           title={canFavorite ? (favorite ? "Quitar de favoritos" : "Añadir a favoritos") : "No disponible para pistas de otras instancias"}
         >{canFavorite && favorite ? "✓" : "♡"}</button>
       </div>
+
+      {#if showLyrics}
+        <div class="np-lyrics" role="region" aria-label="Letra de la canción" tabindex="0">
+          {#if lyricsState === "loading"}
+            <p class="np-lyrics-note">Cargando letra…</p>
+          {:else if lyrics}
+            <p class="np-lyrics-text">{lyrics}</p>
+          {:else if lyricsState === "error"}
+            <p class="np-lyrics-note">No se pudo cargar la letra. Inténtalo de nuevo.</p>
+          {:else}
+            <p class="np-lyrics-note">Esta canción no trae letra incrustada.</p>
+          {/if}
+        </div>
+      {/if}
 
       <div class="np-timeline">
         <input
@@ -193,15 +219,23 @@
         >{loopMode === "one" ? "↻1" : "↻"}</button>
       </div>
 
-      {#if Number.isFinite(volume)}
-        <div class="np-utility">
+      <div class="np-utility">
+        <button
+          class="np-lyric-toggle"
+          class:active={showLyrics}
+          aria-pressed={showLyrics}
+          aria-label={showLyrics ? "Ocultar letra" : "Ver letra"}
+          onclick={() => (showLyrics = !showLyrics)}
+        >Letra</button>
+        {#if Number.isFinite(volume)}
           <label class="np-volume">
             <span aria-hidden="true">Vol</span>
             <input aria-label="Volumen" type="range" min="0" max="1" step="0.05" value={volume} oninput={onVolume} />
           </label>
-        </div>
-      {/if}
+        {/if}
+      </div>
 
+      {#if !showLyrics}
       <button class="np-artist-card" onclick={onOpenArtist}>
         <span class="np-artist-art">
           {#if currentTrack?.cover_url}
@@ -216,6 +250,7 @@
         </span>
         <span class="np-chevron" aria-hidden="true">›</span>
       </button>
+      {/if}
     </section>
   </div>
 </div>
