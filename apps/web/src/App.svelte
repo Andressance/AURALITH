@@ -5,6 +5,7 @@
   import { createFederation } from "./lib/federation.js";
   import { createUploads } from "./lib/uploads.js";
   import { createStats } from "./lib/stats.js";
+  import { createPlaylists } from "./lib/playlists.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -781,6 +782,47 @@
   let publicPlaylistsTotal = 0;
   let publicPlaylistsStatus = "";
   let publicPlaylistsBusy = false;
+  const playlistsArea = createPlaylists({
+    api,
+    apiErrorMessage,
+    loadPlaylists,
+    getCsvName: () => csvPlaylistName,
+    setCsvName: (value) => { csvPlaylistName = value; },
+    setCsvImporting: (value) => { csvImporting = value; },
+    getCsvReport: () => csvImportReport,
+    setCsvReport: (value) => { csvImportReport = value; },
+    setError: (value) => { error = value; },
+    getSelectedPlaylist: () => selectedPlaylist,
+    setSelectedPlaylist: (value) => { selectedPlaylist = value; },
+    setRemotePlaylists: (value) => { remotePlaylists = value; },
+    setRemotePlaylistDetail: (value) => { remotePlaylistDetail = value; },
+    setRemoteStatus: (value) => { remotePlaylistsStatus = value; },
+    setPublicInstances: (value) => { publicPlaylistInstances = value; },
+    getPublicInstanceId: () => publicPlaylistInstanceId,
+    setPublicInstanceId: (value) => { publicPlaylistInstanceId = value; },
+    getPublicPlaylists: () => publicPlaylists,
+    setPublicPlaylists: (value) => { publicPlaylists = value; },
+    setPublicTotal: (value) => { publicPlaylistsTotal = value; },
+    setPublicStatus: (value) => { publicPlaylistsStatus = value; },
+    setPublicBusy: (value) => { publicPlaylistsBusy = value; }
+  });
+  const importPlaylistCsv = (event) => playlistsArea.importCsv(event);
+  const confirmImportCandidate = (result) => playlistsArea.confirmImportCandidate(result);
+  const loadRemotePlaylists = (options) => playlistsArea.loadRemotePlaylists(options);
+  const openRemotePlaylist = (playlist) => playlistsArea.openRemotePlaylist(playlist);
+  const refreshRemotePlaylist = (playlist) => playlistsArea.refreshRemotePlaylist(playlist);
+  const forgetRemotePlaylist = (playlist) => playlistsArea.forgetRemotePlaylist(playlist);
+  const loadRemoteShares = (playlist) => playlistsArea.loadRemoteShares(playlist);
+  const sharePlaylistWithRemote = (playlist, handle) => playlistsArea.shareWithRemote(playlist, handle);
+  const toggleRemotePlaylistDownloads = (playlist, shareId, allow) => playlistsArea.toggleRemoteDownloads(playlist, shareId, allow);
+  const revokeRemotePlaylistShare = (playlist, shareId) => playlistsArea.revokeRemoteShare(playlist, shareId);
+  const setPlaylistVisibility = (playlist) => playlistsArea.setVisibility(playlist);
+  const setPlaylistDownloads = (playlist) => playlistsArea.setDownloads(playlist);
+  const togglePlaylistLibrary = (playlist) => playlistsArea.toggleLibrary(playlist);
+  const loadPublicPlaylistInstances = () => playlistsArea.loadPublicInstances();
+  const loadPublicPlaylists = (...args) => playlistsArea.loadPublicPlaylists(...args);
+  const loadMorePublicPlaylists = () => playlistsArea.loadMorePublicPlaylists();
+  const addPublicPlaylist = (instanceId, playlist) => playlistsArea.addPublicPlaylist(instanceId, playlist);
   let offlineDownloads = [];
   let offlineUsedBytes = 0;
   let offlineQuotaBytes = 0;
@@ -789,16 +831,6 @@
 
   async function loadPlaylists() {
     playlists = await api("/api/playlists");
-  }
-
-  async function loadRemotePlaylists({ keepStatus = false } = {}) {
-    try {
-      remotePlaylists = await api("/api/remote-playlists");
-      if (!keepStatus) remotePlaylistsStatus = "";
-    } catch (cause) {
-      remotePlaylists = [];
-      remotePlaylistsStatus = apiErrorMessage(cause);
-    }
   }
 
   async function loadOfflineDownloads({ keepStatus = false } = {}) {
@@ -862,186 +894,6 @@
       offlineStatus = `Se borró “${download.title}”.`;
     } catch (cause) {
       offlineStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function loadPublicPlaylistInstances() {
-    try {
-      publicPlaylistInstances = await api("/api/remote-playlists/public/instances");
-      if (!publicPlaylistInstances.some(
-        (instance) => instance.instance_id === publicPlaylistInstanceId
-      )) {
-        publicPlaylistInstanceId = publicPlaylistInstances[0]?.instance_id || "";
-      }
-      if (publicPlaylistInstanceId) {
-        await loadPublicPlaylists(publicPlaylistInstanceId);
-      } else {
-        publicPlaylists = [];
-        publicPlaylistsTotal = 0;
-        publicPlaylistsStatus = "";
-      }
-    } catch (cause) {
-      publicPlaylistInstances = [];
-      publicPlaylists = [];
-      publicPlaylistsTotal = 0;
-      publicPlaylistsStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function loadPublicPlaylists(
-    instanceId = publicPlaylistInstanceId,
-    offset = 0,
-    append = false
-  ) {
-    if (!instanceId) {
-      publicPlaylists = [];
-      publicPlaylistsTotal = 0;
-      return;
-    }
-    publicPlaylistsBusy = true;
-    publicPlaylistsStatus = "";
-    try {
-      const query = new URLSearchParams({ instance_id: instanceId, offset: String(offset) });
-      const result = await api(`/api/remote-playlists/public?${query}`);
-      publicPlaylistsTotal = result.total || 0;
-      publicPlaylists = append
-        ? [...publicPlaylists, ...(result.playlists || [])]
-        : result.playlists || [];
-    } catch (cause) {
-      publicPlaylists = [];
-      publicPlaylistsTotal = 0;
-      publicPlaylistsStatus = apiErrorMessage(cause);
-    } finally {
-      publicPlaylistsBusy = false;
-    }
-  }
-
-  async function loadMorePublicPlaylists() {
-    await loadPublicPlaylists(
-      publicPlaylistInstanceId,
-      publicPlaylists.length,
-      true
-    );
-  }
-
-  async function addPublicPlaylist(instanceId, playlist) {
-    publicPlaylistsStatus = "";
-    try {
-      await api("/api/remote-playlists/public", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instance_id: instanceId,
-          playlist_id: playlist.playlist_id,
-        }),
-      });
-      await Promise.all([
-        loadRemotePlaylists(),
-        loadPublicPlaylists(instanceId),
-      ]);
-    } catch (cause) {
-      publicPlaylistsStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function setPlaylistVisibility(playlist) {
-    const visibility = playlist.visibility === "public" ? "private" : "public";
-    try {
-      await api(`/api/playlists/${playlist.id}/visibility`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ visibility }),
-      });
-      await loadPlaylists();
-      if (selectedPlaylist?.id === playlist.id) {
-        selectedPlaylist = { ...selectedPlaylist, visibility };
-      }
-    } catch (cause) {
-      remotePlaylistsStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function setPlaylistDownloads(playlist) {
-    const allowDownloads = !playlist.allow_downloads;
-    try {
-      await api(`/api/playlists/${playlist.id}/visibility`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ allow_downloads: allowDownloads }),
-      });
-      await loadPlaylists();
-      if (selectedPlaylist?.id === playlist.id) {
-        selectedPlaylist = {
-          ...selectedPlaylist,
-          allow_downloads: allowDownloads,
-        };
-      }
-    } catch (cause) {
-      remotePlaylistsStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function openRemotePlaylist(playlist) {
-    remotePlaylistsStatus = "";
-    try {
-      remotePlaylistDetail = await api(`/api/remote-playlists/${playlist.id}`);
-    } catch (cause) {
-      remotePlaylistsStatus = apiErrorMessage(cause);
-    }
-  }
-
-  async function refreshRemotePlaylist(playlist) {
-    remotePlaylistsStatus = "";
-    try {
-      remotePlaylistDetail = await api(`/api/remote-playlists/${playlist.id}/refresh`, {
-        method: "POST",
-      });
-      await loadRemotePlaylists();
-    } catch (cause) {
-      remotePlaylistsStatus = apiErrorMessage(cause);
-      remotePlaylistDetail = null;
-      // The card may be gone now (a revoked playlist is purged), but the reason
-      // must stay on screen instead of being cleared by the reload.
-      await loadRemotePlaylists({ keepStatus: true });
-    }
-  }
-
-  async function loadRemoteShares(playlist) {
-    return api(`/api/playlists/${playlist.id}/remote-shares`);
-  }
-
-  async function sharePlaylistWithRemote(playlist, handle) {
-    return api(`/api/playlists/${playlist.id}/remote-shares`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ handle }),
-    });
-  }
-
-  async function toggleRemotePlaylistDownloads(playlist, shareId, allowDownloads) {
-    return api(
-      `/api/playlists/${playlist.id}/remote-shares/${shareId}`,
-      {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ allow_downloads: allowDownloads }),
-      }
-    );
-  }
-
-  async function revokeRemotePlaylistShare(playlist, shareId) {
-    return api(`/api/playlists/${playlist.id}/remote-shares/${shareId}`, {
-      method: "DELETE",
-    });
-  }
-
-  async function forgetRemotePlaylist(playlist) {
-    try {
-      await api(`/api/remote-playlists/${playlist.id}`, { method: "DELETE" });
-      remotePlaylistDetail = null;
-      await loadRemotePlaylists();
-    } catch (cause) {
-      remotePlaylistsStatus = apiErrorMessage(cause);
     }
   }
 
@@ -1221,48 +1073,6 @@
     });
     playlistName = "";
     await loadPlaylists();
-  }
-
-  async function importPlaylistCsv(event) {
-    event.preventDefault();
-    const formElement = event.currentTarget;
-    const file = formElement.querySelector('input[type="file"]')?.files?.[0];
-    if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
-    form.append("name", csvPlaylistName);
-    csvImporting = true;
-    error = "";
-    try {
-      csvImportReport = await api("/api/playlists/import/csv", {
-        method: "POST",
-        body: form
-      });
-      csvPlaylistName = "";
-      formElement.reset();
-      await loadPlaylists();
-    } catch (cause) {
-      error = cause.message;
-    } finally {
-      csvImporting = false;
-    }
-  }
-
-  async function confirmImportCandidate(result) {
-    if (!csvImportReport || !result.candidate || result.confirmed) return;
-    try {
-      await api(`/api/playlists/${csvImportReport.playlist_id}/tracks/${result.candidate.id}`, {
-        method: "POST"
-      });
-      csvImportReport = {
-        ...csvImportReport,
-        results: csvImportReport.results.map((item) =>
-          item.row === result.row ? { ...item, confirmed: true } : item
-        )
-      };
-    } catch (cause) {
-      error = cause.message;
-    }
   }
 
   async function favorite(track) {
@@ -1819,20 +1629,6 @@
       playlistShares = await api(`/api/playlists/${sharePanelPlaylistId}/shares`);
     } catch (cause) {
       shareError = apiErrorMessage(cause);
-    }
-  }
-
-  async function togglePlaylistLibrary(playlist) {
-    try {
-      await api(`/api/playlists/${playlist.id}/library`, {
-        method: playlist.saved ? "DELETE" : "POST"
-      });
-      await loadPlaylists();
-      if (selectedPlaylist?.id === playlist.id) {
-        selectedPlaylist = await api(`/api/playlists/${playlist.id}`);
-      }
-    } catch (cause) {
-      error = cause.message;
     }
   }
 
