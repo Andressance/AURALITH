@@ -7,5 +7,13 @@ export default defineConfig({
     proxy: {
       "/api": "http://localhost:8000"
     }
+  },
+  preview: {
+    allowedHosts: process.env.VITE_PREVIEW_ALLOWED_HOSTS
+      ? process.env.VITE_PREVIEW_ALLOWED_HOSTS.split(",").map((host) => host.trim()).filter(Boolean)
+      : undefined,
+    proxy: {
+      "/api": "http://localhost:8000"
+    }
   }
 });

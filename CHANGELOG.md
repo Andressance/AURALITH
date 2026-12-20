@@ -66,6 +66,16 @@ All notable changes to Auralith are documented here. The format follows
   stores copies through its configured storage provider, and purges them when a
   revocation or disabling playlist update arrives. Public playlist copies are cleaned
   up on refresh; offline copies are served by the receiving instance, not the browser.
+- Browser offline playback in the web PWA: each download is also saved in IndexedDB
+  (512 MiB local budget) with a "Guardar aquí" action for existing server copies
+  and a two-step "Liberar espacio" button. The service worker keeps the app shell and
+  hashed assets, and the app restores a saved profile when the API is unreachable so
+  stored copies play from a blob URL without a connection.
+- `App.svelte` was split by area into `apps/web/src/lib/federation.js`, `jam.js`,
+  `uploads.js`, `playlists.js`, `stats.js`, `listening.js` and `playback.js`, each
+  with unit tests. The component keeps the reactive state and the markup, so
+  behavior and props are unchanged.
+- Web CI now runs `npm test` and `npm run build` on every push and pull request.
 - Federated jams between accepted remote friends. The host invites a friend using an
   audio-enabled shared playlist; the recipient gets a joinable invitation, can control
   playback and edit the queue, and receives only playlist-scoped metadata. Signed
