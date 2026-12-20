@@ -3605,14 +3605,43 @@ body { background: var(--bg); }
 }
 .offline-play,
 .offline-delete {
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
   border: 0;
   border-radius: 50%;
   background: var(--surface-3);
   color: var(--ink);
   cursor: pointer;
 }
+.offline-actions { display: flex; align-items: center; gap: 8px; }
+.offline-save,
+.offline-clear,
+.offline-clear-confirm button {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 13px;
+}
+.offline-save:hover,
+.offline-clear:hover,
+.offline-clear-confirm button:hover { filter: brightness(1.15); }
+.offline-local-badge { color: var(--accent) !important; }
+.offline-server-only { color: var(--ink-muted) !important; }
+.offline-banner {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 196, 0, 0.12);
+  color: #ffd166;
+  font-size: 13px;
+}
+.offline-clear-confirm { display: grid; gap: 8px; font-size: 13px; color: var(--ink-muted); }
+.offline-clear-confirm > div { display: flex; flex-wrap: wrap; gap: 8px; }
+.offline-clear-danger { color: #ffb4b4; }
 .offline-track-info { display: grid; gap: 4px; min-width: 0; }
 .offline-track-info span { color: var(--ink-muted); font-size: 12px; overflow-wrap: anywhere; }
 .offline-delete:hover { color: var(--danger, #ff6b6b); }

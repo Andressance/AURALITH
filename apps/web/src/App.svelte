@@ -9,6 +9,20 @@
   import { createJam as createJamSession } from "./lib/jam.js";
   import { createListening, readPlayCounts } from "./lib/listening.js";
   import {
+    MAX_LOCAL_OFFLINE_BYTES,
+    clearOfflineCopies,
+    clearOfflineProfile,
+    deleteOfflineCopy,
+    fetchAndSaveOffline,
+    getOfflineCopy,
+    isOfflineError,
+    listOfflineCopies,
+    localBytesOf,
+    mergeOfflineDownloads,
+    readOfflineProfile,
+    saveOfflineProfile
+  } from "./lib/offlineStore.js";
+  import {
     cycleLoopMode as nextLoopMode,
     enqueue,
     moveUpcomingTrack,
@@ -428,6 +442,10 @@
     nowPlayingOpen = false;
   });
 
+  window.addEventListener("online", () => {
+    if (offlineMode) load().catch(() => {});
+  });
+
   function focusedControlUsesSpace() {
     const element = document.activeElement;
     if (!element || element === document.body) return false;
@@ -531,10 +549,19 @@
   }
 
   async function load() {
-    profile = await api("/api/me");
+    let me;
+    try {
+      me = await api("/api/me");
+    } catch (cause) {
+      if (isOfflineError(cause) && (await restoreOfflineSession())) return;
+      throw cause;
+    }
+    profile = me;
     profileName = profile.display_name || profile.username;
     profileUsername = profile.username;
     authenticated = true;
+    offlineMode = false;
+    saveOfflineProfile(window.localStorage, profile);
     await loadFriends();
     await Promise.all([
       loadTracks(),
@@ -898,25 +925,61 @@
   let offlineQuotaBytes = 0;
   let offlineMaxFileBytes = 0;
   let offlineStatus = "";
+  let offlineMode = false;
+  let offlineObjectUrl = null;
+  const offlineOwner = () => profile?.username || profileUsername || "";
+
+  async function restoreOfflineSession() {
+    const saved = readOfflineProfile(window.localStorage);
+    if (!saved) return false;
+    const records = await listOfflineCopies(saved.profile.username).catch(() => []);
+    if (!records.length) return false;
+    profile = saved.profile;
+    profileName = profile.display_name || profile.username;
+    profileUsername = profile.username;
+    authenticated = true;
+    offlineMode = true;
+    activeView = "offline";
+    nowPlayingOpen = false;
+    await loadOfflineDownloads({ keepStatus: true });
+    offlineStatus = "Sin conexión: solo puedes reproducir las copias guardadas en este dispositivo.";
+    return true;
+  }
 
   async function loadPlaylists() {
     playlists = await api("/api/playlists");
   }
 
   async function loadOfflineDownloads({ keepStatus = false } = {}) {
+    const records = await listOfflineCopies(offlineOwner()).catch(() => []);
+    offlineUsedBytes = localBytesOf(records);
+    offlineQuotaBytes = MAX_LOCAL_OFFLINE_BYTES;
     try {
       const result = await api("/api/offline-downloads");
-      offlineDownloads = result.downloads || [];
-      offlineUsedBytes = result.used_bytes || 0;
-      offlineQuotaBytes = result.quota_bytes || 0;
-      offlineMaxFileBytes = result.max_file_bytes || 0;
+      offlineMaxFileBytes = Math.min(
+        Number(result.max_file_bytes) || MAX_LOCAL_OFFLINE_BYTES,
+        MAX_LOCAL_OFFLINE_BYTES
+      );
+      offlineDownloads = mergeOfflineDownloads(result.downloads || [], records);
       if (!keepStatus) offlineStatus = "";
       return true;
     } catch (cause) {
-      offlineDownloads = [];
-      offlineStatus = apiErrorMessage(cause);
-      return false;
+      offlineDownloads = mergeOfflineDownloads([], records);
+      offlineMaxFileBytes = MAX_LOCAL_OFFLINE_BYTES;
+      if (!keepStatus && !isOfflineError(cause)) offlineStatus = apiErrorMessage(cause);
+      return records.length > 0 || isOfflineError(cause);
     }
+  }
+
+  async function cacheOfflineCopy(download) {
+    const existing = await getOfflineCopy(download.download_id).catch(() => null);
+    if (existing?.blob) return existing;
+    return fetchAndSaveOffline(download, {
+      apiBase: API_BASE,
+      token: sessionToken,
+      owner: offlineOwner(),
+      limit: MAX_LOCAL_OFFLINE_BYTES
+    });
   }
 
   async function loadRemoteJams() {
@@ -935,19 +998,56 @@
     }
     offlineStatus = "";
     try {
-      await api(
+      const saved = await api(
         `/api/remote-playlists/${playlist.id}/tracks/${track.id}/download`,
         { method: "POST" }
       );
+      let localError = null;
+      try {
+        await cacheOfflineCopy(saved);
+      } catch (cause) {
+        localError = cause;
+      }
       const refreshed = await loadOfflineDownloads({ keepStatus: true });
       if (!refreshed) return;
-      offlineStatus = `“${track.title}” ya está disponible en Descargas offline.`;
+      offlineStatus = localError
+        ? `“${track.title}” se guardó en el servidor, pero no en este dispositivo: ${localError.message}`
+        : `“${track.title}” ya está disponible en Descargas offline.`;
     } catch (cause) {
       offlineStatus = apiErrorMessage(cause);
     }
   }
 
+  async function saveOfflineDownloadLocally(download) {
+    if (offlineMode) {
+      offlineStatus = "Sin conexión: no se puede descargar nada nuevo.";
+      return;
+    }
+    offlineStatus = "";
+    try {
+      await cacheOfflineCopy(download);
+      await loadOfflineDownloads({ keepStatus: true });
+      offlineStatus = `“${download.title}” se guardó en este dispositivo.`;
+    } catch (cause) {
+      offlineStatus = cause.message;
+    }
+  }
+
   async function playOfflineDownload(download) {
+    offlineStatus = "";
+    const record = await getOfflineCopy(download.download_id).catch(() => null);
+    if (record?.blob) {
+      if (offlineObjectUrl) URL.revokeObjectURL(offlineObjectUrl);
+      offlineObjectUrl = URL.createObjectURL(record.blob);
+      const track = { ...download, offline: true, stream_url: offlineObjectUrl };
+      playbackQueue = [track];
+      await play(track);
+      return;
+    }
+    if (offlineMode || !download.stream_url) {
+      error = "Esta descarga no está guardada en este dispositivo.";
+      return;
+    }
     const track = { ...download, offline: true };
     playbackQueue = [track];
     await play(track);
@@ -956,14 +1056,40 @@
   async function deleteOfflineDownload(download) {
     offlineStatus = "";
     try {
-      await api(`/api/offline-downloads/${download.download_id}`, {
-        method: "DELETE",
-      });
+      await deleteOfflineCopy(download.download_id).catch(() => {});
+      if (currentTrack?.download_id === download.download_id && audio) audio.pause();
+      if (!offlineMode) {
+        try {
+          await api(`/api/offline-downloads/${download.download_id}`, {
+            method: "DELETE",
+          });
+        } catch (cause) {
+          if (!isOfflineError(cause)) throw cause;
+        }
+      }
       const refreshed = await loadOfflineDownloads({ keepStatus: true });
       if (!refreshed) return;
-      offlineStatus = `Se borró “${download.title}”.`;
+      offlineStatus = offlineMode
+        ? `Se borró la copia local de “${download.title}”.`
+        : `Se borró “${download.title}”.`;
     } catch (cause) {
       offlineStatus = apiErrorMessage(cause);
+    }
+  }
+
+  async function clearLocalOfflineCopies() {
+    offlineStatus = "";
+    try {
+      await clearOfflineCopies(offlineOwner());
+      if (offlineObjectUrl) {
+        URL.revokeObjectURL(offlineObjectUrl);
+        offlineObjectUrl = null;
+      }
+      if (currentTrack?.offline && audio) audio.pause();
+      await loadOfflineDownloads({ keepStatus: true });
+      offlineStatus = "Se liberó el espacio local de las descargas.";
+    } catch (cause) {
+      offlineStatus = cause.message;
     }
   }
 
@@ -1522,11 +1648,13 @@
   async function logout() {
     // Send the last listening session before the session token stops working,
     // but never keep the user waiting on a dead connection.
-    await Promise.race([
-      flushListening(),
-      new Promise((resolve) => setTimeout(resolve, 2000))
-    ]);
-    await api("/api/auth/logout", { method: "POST" });
+    if (!offlineMode) {
+      await Promise.race([
+        flushListening(),
+        new Promise((resolve) => setTimeout(resolve, 2000))
+      ]);
+      await api("/api/auth/logout", { method: "POST" });
+    }
     leaveJamLocal();
     clearTimeout(devicesRetry);
     if (devicesSocket) {
@@ -1538,6 +1666,8 @@
     remoteTargetId = null;
     sessionToken = "";
     localStorage.removeItem("auralith_session_token");
+    clearOfflineProfile(window.localStorage);
+    offlineMode = false;
     authenticated = false;
   }
 
@@ -1550,6 +1680,7 @@
         body: JSON.stringify({ username: profileUsername, display_name: profileName })
       });
       profileName = profile.display_name;
+      saveOfflineProfile(window.localStorage, profile);
       navigateView("library");
     } catch (cause) {
       error = cause.message;
@@ -2400,8 +2531,11 @@
           usedBytes={offlineUsedBytes}
           quotaBytes={offlineQuotaBytes}
           maxFileBytes={offlineMaxFileBytes}
+          {offlineMode}
           onPlay={playOfflineDownload}
           onDelete={deleteOfflineDownload}
+          onSaveLocal={saveOfflineDownloadLocally}
+          onClearLocal={clearLocalOfflineCopies}
         />
       {:else if activeView === "playlists"}
         <PlaylistsPage
