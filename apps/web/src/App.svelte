@@ -4,6 +4,7 @@
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
   import { createFederation } from "./lib/federation.js";
   import { createUploads } from "./lib/uploads.js";
+  import { createStats } from "./lib/stats.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -269,10 +270,30 @@
   let statsError = "";
   let dashboardWidgets = [];
   let dashboardSaving = false;
-  let wrappedRequestId = 0;
-  let statsRequestId = 0;
-  let dashboardSaveId = 0;
-  let dashboardSaveChain = Promise.resolve();
+  const stats = createStats({
+    api,
+    getWrapped: () => wrapped,
+    setWrapped: (value) => { wrapped = value; },
+    getWrappedYears: () => wrappedYears,
+    setWrappedYears: (value) => { wrappedYears = value; },
+    getWrappedYear: () => wrappedYear,
+    setWrappedYear: (value) => { wrappedYear = value; },
+    setWrappedLoading: (value) => { wrappedLoading = value; },
+    setWrappedError: (value) => { wrappedError = value; },
+    getStatsOverview: () => statsOverview,
+    setStatsOverview: (value) => { statsOverview = value; },
+    getStatsPeriod: () => statsPeriod,
+    setStatsPeriod: (value) => { statsPeriod = value; },
+    setStatsLoading: (value) => { statsLoading = value; },
+    setStatsError: (value) => { statsError = value; },
+    getDashboardWidgets: () => dashboardWidgets,
+    setDashboardWidgets: (value) => { dashboardWidgets = value; },
+    setDashboardSaving: (value) => { dashboardSaving = value; }
+  });
+  const loadWrapped = (year) => stats.loadWrapped(year);
+  const loadStats = (period) => stats.loadStats(period);
+  const saveDashboardWidgets = (widgets) => stats.saveDashboardWidgets(widgets);
+  const resetDashboard = () => stats.resetDashboard();
   let listenedTrack = null;
   let listenedSeconds = 0;
   let listenedAt = 0;
@@ -2734,89 +2755,6 @@
       return;
     }
     return toggleFavorite(currentTrack);
-  }
-
-  async function loadWrapped(year) {
-    const request = ++wrappedRequestId;
-    wrappedLoading = true;
-    wrappedError = "";
-    try {
-      const years = await api("/api/stats/years");
-      const result = await api(`/api/stats/wrapped?year=${encodeURIComponent(year)}`);
-      // Changing the year quickly can make an older response arrive last.
-      if (request !== wrappedRequestId) return;
-      wrappedYears = years;
-      wrapped = result;
-      wrappedYear = result.year;
-    } catch (cause) {
-      if (request === wrappedRequestId) wrappedError = cause.message;
-    } finally {
-      if (request === wrappedRequestId) wrappedLoading = false;
-    }
-  }
-
-  async function loadStats(period = statsPeriod) {
-    const request = ++statsRequestId;
-    statsLoading = true;
-    statsError = "";
-    try {
-      const [overview, layout] = await Promise.all([
-        api(`/api/stats/overview?period=${encodeURIComponent(period)}`),
-        api("/api/stats/dashboard")
-      ]);
-      if (request !== statsRequestId) return;
-      statsOverview = overview;
-      statsPeriod = period;
-      dashboardWidgets = layout.widgets || [];
-    } catch (cause) {
-      if (request === statsRequestId) statsError = cause.message;
-    } finally {
-      if (request === statsRequestId) statsLoading = false;
-    }
-  }
-
-  // Layout writes are chained so two quick edits cannot reach the server out of
-  // order and leave the older design stored. Only the newest answer is applied.
-  function saveDashboardWidgets(widgets) {
-    const request = ++dashboardSaveId;
-    dashboardWidgets = widgets;
-    dashboardSaving = true;
-    statsError = "";
-    dashboardSaveChain = dashboardSaveChain.then(async () => {
-      try {
-        const saved = await api("/api/stats/dashboard", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ widgets })
-        });
-        if (request === dashboardSaveId) dashboardWidgets = saved.widgets || widgets;
-      } catch (cause) {
-        if (request !== dashboardSaveId) return;
-        statsError = cause.message;
-        // Do not leave edits on screen that the server rejected.
-        await loadStats(statsPeriod);
-      } finally {
-        if (request === dashboardSaveId) dashboardSaving = false;
-      }
-    });
-    return dashboardSaveChain;
-  }
-
-  function resetDashboard() {
-    const request = ++dashboardSaveId;
-    dashboardSaving = true;
-    statsError = "";
-    dashboardSaveChain = dashboardSaveChain.then(async () => {
-      try {
-        const saved = await api("/api/stats/dashboard/reset", { method: "POST" });
-        if (request === dashboardSaveId) dashboardWidgets = saved.widgets || [];
-      } catch (cause) {
-        if (request === dashboardSaveId) statsError = cause.message;
-      } finally {
-        if (request === dashboardSaveId) dashboardSaving = false;
-      }
-    });
-    return dashboardSaveChain;
   }
 
   // Listening time is measured from the media element, so seeks and buffering do not
