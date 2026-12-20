@@ -39,6 +39,7 @@ export function downloadFromLocalRecord(record) {
     download_id: record.download_id,
     offline: true,
     local_copy: true,
+    size_bytes: Number(record.size_bytes) || Number(record.blob?.size) || 0,
     local_size_bytes: Number(record.size_bytes) || Number(record.blob?.size) || 0,
     saved_at: record.saved_at || null
   };

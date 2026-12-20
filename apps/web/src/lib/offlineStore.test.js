@@ -36,6 +36,7 @@ test("downloadFromLocalRecord keeps metadata and marks the local copy", () => {
   assert.equal(download.title, "Tema");
   assert.equal(download.offline, true);
   assert.equal(download.local_copy, true);
+  assert.equal(download.size_bytes, 120);
   assert.equal(download.local_size_bytes, 120);
   assert.equal(download.saved_at, 99);
 });

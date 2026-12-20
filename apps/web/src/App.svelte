@@ -473,8 +473,8 @@
     // Media URLs are signed by the API and the session token is no longer accepted
     // in the query string, so there is no unauthenticated URL to build here.
     if (!track?.stream_url) return undefined;
-    // A storage URL already points at the backend; only API paths need the base.
-    if (/^https?:\/\//i.test(track.stream_url)) return track.stream_url;
+    // A storage URL already points at the backend; blob URLs belong to this page.
+    if (/^(https?:|blob:|data:)/i.test(track.stream_url)) return track.stream_url;
     return `${API_BASE}${track.stream_url}`;
   }
 
@@ -942,7 +942,6 @@
     activeView = "offline";
     nowPlayingOpen = false;
     await loadOfflineDownloads({ keepStatus: true });
-    offlineStatus = "Sin conexión: solo puedes reproducir las copias guardadas en este dispositivo.";
     return true;
   }
 
