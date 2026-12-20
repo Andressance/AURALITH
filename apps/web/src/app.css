@@ -3852,6 +3852,31 @@ body { background: var(--bg); }
   .playlist-search-empty { padding: 22px 12px; font-size: 13px; }
 }
 
+/* Continue listening ------------------------------------------------------ */
+.continue-listening {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+}
+.continue-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.continue-text small { color: var(--brand-300); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
+.continue-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.continue-text span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-muted); font-size: 12px; }
+.continue-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.continue-actions button { min-height: 44px; border: 0; border-radius: 999px; font-weight: 800; }
+.continue-resume { padding: 0 16px; background: var(--brand-500); color: #fff; }
+.continue-dismiss { width: 44px; min-width: 44px; background: var(--surface-3); color: var(--ink-soft); font-size: 20px; }
+@media (max-width: 760px) {
+  .continue-listening { flex-wrap: wrap; }
+  .continue-actions { width: 100%; }
+  .continue-resume { flex: 1; }
+}
+
 /* Confirm dialog --------------------------------------------------------- */
 .confirm-backdrop {
   position: fixed;

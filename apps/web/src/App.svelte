@@ -5,6 +5,8 @@
   import { addToQueue, nextQueueIndex } from "./lib/queue.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
+  import ContinueListening from "./components/ContinueListening.svelte";
+  import { loadPlayerState, restoreQueue, savePlayerState } from "./lib/playerState.js";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
   import ItemSharePanel from "./components/ItemSharePanel.svelte";
@@ -127,6 +129,18 @@
   let shuffleMode = false;
   let loopMode = "off";
   let showQueuePanel = false;
+  let resumeState = null;
+  let persistTimer = null;
+  // Save once per five seconds of playback instead of on every timeupdate.
+  $: playbackProgressBucket = Math.floor(progress / 5);
+  $: if (authenticated && currentTrack) {
+    playbackQueue;
+    currentTrack;
+    shuffleMode;
+    loopMode;
+    playbackProgressBucket;
+    schedulePersistPlayerState();
+  }
   let csvPlaylistName = "";
   let csvImporting = false;
   let csvImportReport = null;
@@ -164,6 +178,67 @@
     const request = confirmRequest;
     confirmRequest = null;
     request?.resolve(result);
+  }
+
+  function playerStorage() {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistPlayerState() {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    if (!currentTrack || !playbackQueue.length) {
+      savePlayerState(playerStorage(), null);
+      return;
+    }
+    savePlayerState(playerStorage(), {
+      queueIds: playbackQueue.map((track) => track.id),
+      currentTrackId: currentTrack.id,
+      position: progress,
+      shuffle: shuffleMode,
+      loop: loopMode,
+      updatedAt: Date.now()
+    });
+  }
+
+  function schedulePersistPlayerState() {
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistPlayerState();
+    }, 1500);
+  }
+
+  function restoreSavedPlayerState() {
+    const saved = loadPlayerState(playerStorage());
+    if (!saved) return;
+    const restored = restoreQueue(saved, tracks);
+    if (!restored) {
+      savePlayerState(playerStorage(), null);
+      return;
+    }
+    resumeState = restored;
+  }
+
+  function resumeListening() {
+    const restored = resumeState;
+    if (!restored) return;
+    resumeState = null;
+    playbackQueue = restored.queue;
+    shuffleMode = restored.shuffle;
+    loopMode = restored.loop;
+    progress = restored.position;
+    pendingLoad = { position: restored.position, playing: true };
+    play(restored.currentTrack);
+  }
+
+  function dismissResume() {
+    resumeState = null;
+    savePlayerState(playerStorage(), null);
   }
 
   function clearRemoteSearch() {
@@ -417,6 +492,7 @@
       loadOfflineDownloads(),
       loadRemoteJams(),
     ]);
+    restoreSavedPlayerState();
     if (profile.role === "owner") {
       await loadOwnerUsers();
       await loadStorageSettings();
@@ -2523,6 +2599,7 @@
       return;
     }
     if (currentTrack?.id !== track.id) flushListening();
+    resumeState = null;
     if (!playbackQueue.some((item) => item.id === track.id)) {
       playbackQueue = [track];
     }
@@ -3130,9 +3207,15 @@
 
   // Keep the last partial session when the tab is hidden or closed.
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) flushListening({ keepalive: true });
+    if (document.hidden) {
+      flushListening({ keepalive: true });
+      persistPlayerState();
+    }
   });
-  window.addEventListener("pagehide", () => flushListening({ keepalive: true }));
+  window.addEventListener("pagehide", () => {
+    flushListening({ keepalive: true });
+    persistPlayerState();
+  });
 
   load().catch(() => {});
 </script>
@@ -3435,6 +3518,9 @@
           onDragEnd={endTrackDrag}
         />
       {:else if activeView === "library"}
+        {#if resumeState}
+          <ContinueListening resume={resumeState} onResume={resumeListening} onDismiss={dismissResume} />
+        {/if}
         <TrackGrid
           {visibleTracks}
           {currentTrack}
