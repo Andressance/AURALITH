@@ -46,3 +46,19 @@ export function nextQueueIndex(queue, currentTrackId, { shuffle = false, random 
   }
   return currentIndex >= 0 ? (currentIndex + 1) % queue.length : 0;
 }
+
+// Drag-and-drop reorder for the queue panel. Only upcoming tracks move: the
+// track that is playing and everything before it keep their place.
+export function reorderQueue(queue, fromId, toId, { currentTrackId = null } = {}) {
+  const fromIndex = queue.findIndex((item) => item.id === fromId);
+  const toIndex = queue.findIndex((item) => item.id === toId);
+  if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return [...queue];
+  const currentIndex =
+    currentTrackId == null ? -1 : queue.findIndex((item) => item.id === currentTrackId);
+  const firstUpcoming = currentIndex >= 0 ? currentIndex + 1 : 0;
+  if (fromIndex < firstUpcoming || toIndex < firstUpcoming) return [...queue];
+  const next = [...queue];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}

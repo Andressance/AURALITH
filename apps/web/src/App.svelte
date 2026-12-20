@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
-  import { addToQueue, nextQueueIndex } from "./lib/queue.js";
+  import { addToQueue, nextQueueIndex, reorderQueue } from "./lib/queue.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import ContinueListening from "./components/ContinueListening.svelte";
@@ -2764,6 +2764,12 @@
     return true;
   }
 
+  function reorderQueuedTrack(fromId, toId) {
+    playbackQueue = reorderQueue(playbackQueue, fromId, toId, {
+      currentTrackId: currentTrack?.id
+    });
+  }
+
   function removeQueuedTrack(trackId) {
     playbackQueue = playbackQueue.filter((track) => track.id !== trackId);
   }
@@ -3743,6 +3749,7 @@
         onPlayTrack={playTrack}
         onRemove={removeQueuedTrack}
         onMove={moveQueuedTrack}
+        onReorder={reorderQueuedTrack}
         onClear={clearPlaybackQueue}
         onEnqueue={enqueueTrack}
       />

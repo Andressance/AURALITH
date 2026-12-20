@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addToQueue, nextQueueIndex } from "./queue.js";
+import { addToQueue, nextQueueIndex, reorderQueue } from "./queue.js";
 
 const track = (id) => ({ id, title: `Track ${id}`, stream_url: `/api/tracks/${id}/stream` });
 
@@ -65,4 +65,27 @@ test("next skips shuffle candidates and wraps without shuffle", () => {
   assert.equal(nextQueueIndex(queue, 1), 1);
   const shuffled = nextQueueIndex(queue, 2, { shuffle: true, random: () => 0 });
   assert.equal(shuffled, 0);
+});
+
+test("drag reorder moves an upcoming track to another upcoming position", () => {
+  const queue = [track(1), track(2), track(3), track(4)];
+  const next = reorderQueue(queue, 4, 2, { currentTrackId: 1 });
+  assert.deepEqual(next.map((item) => item.id), [1, 4, 2, 3]);
+  assert.deepEqual(queue.map((item) => item.id), [1, 2, 3, 4]);
+});
+
+test("drag reorder never moves the playing track or anything before it", () => {
+  const queue = [track(1), track(2), track(3)];
+  assert.deepEqual(
+    reorderQueue(queue, 3, 1, { currentTrackId: 2 }).map((item) => item.id),
+    [1, 2, 3]
+  );
+  assert.deepEqual(
+    reorderQueue(queue, 2, 3, { currentTrackId: 2 }).map((item) => item.id),
+    [1, 2, 3]
+  );
+  assert.deepEqual(
+    reorderQueue(queue, 99, 3, { currentTrackId: 2 }).map((item) => item.id),
+    [1, 2, 3]
+  );
 });

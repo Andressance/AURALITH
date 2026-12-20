@@ -8,10 +8,27 @@
   export let onPlayTrack;
   export let onRemove;
   export let onMove;
+  export let onReorder = () => {};
   export let onClear;
   export let onEnqueue;
 
   let queueSearch = "";
+  let draggingId = null;
+
+  function startDrag(event, trackId) {
+    draggingId = trackId;
+    event.dataTransfer?.setData?.("text/plain", String(trackId));
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  }
+
+  function dragOver(event) {
+    if (draggingId != null) event.preventDefault();
+  }
+
+  function dropOn(trackId) {
+    if (draggingId != null && draggingId !== trackId) onReorder(draggingId, trackId);
+    draggingId = null;
+  }
 
   $: currentIndex = playbackQueue.findIndex(
     (track) => track.id === currentTrack?.id
@@ -50,7 +67,15 @@
     </div>
   {/if}
   {#each upcomingTracks as track, index (track.id)}
-    <article class="queue-item">
+    <article
+      class="queue-item"
+      class:dragging={draggingId === track.id}
+      draggable="true"
+      ondragstart={(event) => startDrag(event, track.id)}
+      ondragover={dragOver}
+      ondrop={(event) => { event.preventDefault(); dropOn(track.id); }}
+      ondragend={() => (draggingId = null)}
+    >
       <span class="queue-position">{index + 1}</span>
       <button class="queue-track" onclick={() => onPlayTrack(track)}>
         <strong>{track.title}</strong>

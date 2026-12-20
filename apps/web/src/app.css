@@ -1128,6 +1128,7 @@ button { cursor: pointer; }
 .queue-panel article > button:last-child { border: 0; background: transparent; color: var(--brand-200); font-size: 18px; }
 .queue-panel > p { color: var(--ink-soft); font-size: 13px; }
 .queue-item-actions { display: flex; gap: 2px; }
+.queue-item.dragging { opacity: .45; }
 .queue-item-actions button,
 .queue-search-results article > button {
   width: 28px;
