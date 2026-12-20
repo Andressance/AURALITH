@@ -18,17 +18,20 @@ from sqlalchemy.orm import Session
 from apps.api.deps import current_user, db_session, is_track_hidden
 from apps.api.media import versioned_image_url
 from apps.api.models import (
+    HiddenTrack,
     ListeningPlay,
     StatsDashboard,
     Track,
     User,
     normalize_utc,
 )
+from apps.api.serializers import track_to_dict
 
 router = APIRouter()
 
 MAX_PLAY_SECONDS = 6 * 60 * 60
 TOP_LIMIT = 10
+DISCOVERY_LIMIT = 12
 UNKNOWN_ARTIST = "Artista desconocido"
 UNKNOWN_ALBUM = "Sin álbum"
 
@@ -598,6 +601,112 @@ def overview(
             }
             for entry in top_genres
         ],
+    }
+
+
+@router.get("/api/stats/discovery")
+def discovery(
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    """"Escuchado hace poco" and "Para ti" built from this account's own history."""
+    hidden: set[int] = set()
+    if user.role != "owner":
+        hidden = set(
+            db.scalars(
+                select(HiddenTrack.track_id).where(HiddenTrack.user_id == user.id)
+            )
+        )
+
+    # Recently played: one row per track, newest first.
+    recent_rows = db.execute(
+        select(
+            ListeningPlay.track_id,
+            func.max(ListeningPlay.played_at).label("last_played"),
+        )
+        .where(ListeningPlay.user_id == user.id)
+        .group_by(ListeningPlay.track_id)
+        .order_by(func.max(ListeningPlay.played_at).desc())
+        .limit(DISCOVERY_LIMIT * 2)
+    ).all()
+    recent_tracks: list[Track] = []
+    recent_ids: set[int] = set()
+    for row in recent_rows:
+        if row.track_id in hidden or row.track_id in recent_ids:
+            continue
+        track = db.get(Track, row.track_id)
+        if track is None:
+            continue
+        recent_tracks.append(track)
+        recent_ids.add(track.id)
+        if len(recent_tracks) >= DISCOVERY_LIMIT:
+            break
+
+    # Affinity: what this account plays most, by artist and genre.
+    play_rows = db.execute(
+        select(
+            ListeningPlay.track_id,
+            func.count(ListeningPlay.id).label("plays"),
+            func.max(ListeningPlay.played_at).label("last_played"),
+        )
+        .where(ListeningPlay.user_id == user.id)
+        .group_by(ListeningPlay.track_id)
+    ).all()
+    played = {
+        row.track_id: {
+            "plays": int(row.plays),
+            "last": normalize_utc(row.last_played) if row.last_played else None,
+        }
+        for row in play_rows
+    }
+
+    all_tracks = list(
+        db.scalars(select(Track).order_by(Track.created_at.desc(), Track.id.desc()))
+    )
+    visible = [track for track in all_tracks if track.id not in hidden]
+    by_id = {track.id: track for track in all_tracks}
+    artist_weight: dict[str, int] = {}
+    genre_weight: dict[str, int] = {}
+    for track_id, info in played.items():
+        track = by_id.get(track_id)
+        if track is None:
+            continue
+        artist = _artist_of(track).casefold()
+        artist_weight[artist] = artist_weight.get(artist, 0) + info["plays"]
+        if track.genre:
+            genre = track.genre.casefold()
+            genre_weight[genre] = genre_weight.get(genre, 0) + info["plays"]
+
+    now = datetime.now(timezone.utc)
+    candidates: list[tuple[float, Track]] = []
+    for index, track in enumerate(visible):
+        if track.id in recent_ids:
+            continue
+        score = 0.0
+        score += 3.0 * artist_weight.get(_artist_of(track).casefold(), 0)
+        if track.genre:
+            score += 2.0 * genre_weight.get(track.genre.casefold(), 0)
+        info = played.get(track.id)
+        if info:
+            last = info["last"]
+            days = (now - last).days if last is not None else 999
+            # Do not suggest again what was just played.
+            if days < 7:
+                continue
+            score -= 1.0
+        else:
+            score += 1.0
+        # Break ties towards the newest upload.
+        score -= index * 0.0001
+        candidates.append((score, track))
+    candidates.sort(key=lambda item: (-item[0], (item[1].title or "").casefold()))
+    for_you = [track for _, track in candidates[:DISCOVERY_LIMIT]]
+    if not for_you:
+        for_you = [track for track in visible if track.id not in recent_ids][:DISCOVERY_LIMIT]
+
+    return {
+        "recent": [track_to_dict(track, user) for track in recent_tracks],
+        "for_you": [track_to_dict(track, user) for track in for_you],
     }
 
 

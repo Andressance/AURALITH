@@ -2,7 +2,12 @@
   import { tick } from "svelte";
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
+  import { addToQueue, nextQueueIndex, reorderQueue } from "./lib/queue.js";
   import ArtistPage from "./components/ArtistPage.svelte";
+  import ConfirmDialog from "./components/ConfirmDialog.svelte";
+  import ContinueListening from "./components/ContinueListening.svelte";
+  import DiscoveryShelves from "./components/DiscoveryShelves.svelte";
+  import { loadPlayerState, restoreQueue, savePlayerState } from "./lib/playerState.js";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
   import ItemSharePanel from "./components/ItemSharePanel.svelte";
@@ -125,6 +130,23 @@
   let shuffleMode = false;
   let loopMode = "off";
   let showQueuePanel = false;
+  let resumeState = null;
+  let persistTimer = null;
+  let lyricsText = null;
+  let lyricsState = "idle";
+  let lyricsTrackId = null;
+  let discoveryRecent = [];
+  let discoveryForYou = [];
+  // Save once per five seconds of playback instead of on every timeupdate.
+  $: playbackProgressBucket = Math.floor(progress / 5);
+  $: if (authenticated && currentTrack) {
+    playbackQueue;
+    currentTrack;
+    shuffleMode;
+    loopMode;
+    playbackProgressBucket;
+    schedulePersistPlayerState();
+  }
   let csvPlaylistName = "";
   let csvImporting = false;
   let csvImportReport = null;
@@ -149,6 +171,117 @@
     ? searchLibrary(tracks, searchQuery, artistIndex)
     : { artists: [], albums: [], tracks: [] };
   $: federatedTrackGroups = groupFederatedTracks(searchResults.tracks, remoteSearchMatches);
+
+  // Replacements for window.confirm: the dialog is our own, big enough to tap
+  // on phones, and keeps keyboard focus inside until the user answers.
+  let confirmRequest = null;
+  function askConfirm(message, confirmLabel = "Aceptar", danger = true) {
+    return new Promise((resolve) => {
+      confirmRequest = { message, confirmLabel, danger, resolve };
+    });
+  }
+  function resolveConfirm(result) {
+    const request = confirmRequest;
+    confirmRequest = null;
+    request?.resolve(result);
+  }
+
+  async function loadDiscovery() {
+    try {
+      const result = await api("/api/stats/discovery");
+      discoveryRecent = result?.recent || [];
+      discoveryForYou = result?.for_you || [];
+    } catch {
+      discoveryRecent = [];
+      discoveryForYou = [];
+    }
+  }
+
+  async function loadLyricsFor(track) {
+    if (!track || track.id == null || track.remote || track.offline) {
+      lyricsTrackId = track?.id ?? null;
+      lyricsText = null;
+      lyricsState = "unavailable";
+      return;
+    }
+    if (lyricsTrackId === track.id && lyricsState !== "idle") return;
+    lyricsTrackId = track.id;
+    lyricsState = "loading";
+    lyricsText = null;
+    try {
+      const result = await api(`/api/tracks/${track.id}/lyrics`);
+      if (lyricsTrackId !== track.id) return;
+      lyricsText = result?.lyrics || null;
+      lyricsState = lyricsText ? "ready" : "empty";
+    } catch {
+      if (lyricsTrackId !== track.id) return;
+      lyricsText = null;
+      lyricsState = "error";
+    }
+  }
+
+  $: if (nowPlayingOpen && currentTrack) loadLyricsFor(currentTrack);
+
+  function playerStorage() {
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistPlayerState() {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    if (!currentTrack || !playbackQueue.length) {
+      savePlayerState(playerStorage(), null);
+      return;
+    }
+    savePlayerState(playerStorage(), {
+      queueIds: playbackQueue.map((track) => track.id),
+      currentTrackId: currentTrack.id,
+      position: progress,
+      shuffle: shuffleMode,
+      loop: loopMode,
+      updatedAt: Date.now()
+    });
+  }
+
+  function schedulePersistPlayerState() {
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistPlayerState();
+    }, 1500);
+  }
+
+  function restoreSavedPlayerState() {
+    const saved = loadPlayerState(playerStorage());
+    if (!saved) return;
+    const restored = restoreQueue(saved, tracks);
+    if (!restored) {
+      savePlayerState(playerStorage(), null);
+      return;
+    }
+    resumeState = restored;
+  }
+
+  function resumeListening() {
+    const restored = resumeState;
+    if (!restored) return;
+    resumeState = null;
+    playbackQueue = restored.queue;
+    shuffleMode = restored.shuffle;
+    loopMode = restored.loop;
+    progress = restored.position;
+    pendingLoad = { position: restored.position, playing: true };
+    play(restored.currentTrack);
+  }
+
+  function dismissResume() {
+    resumeState = null;
+    savePlayerState(playerStorage(), null);
+  }
 
   function clearRemoteSearch() {
     clearTimeout(remoteSearchTimer);
@@ -400,7 +533,9 @@
       loadRemoteItems(),
       loadOfflineDownloads(),
       loadRemoteJams(),
+      loadDiscovery(),
     ]);
+    restoreSavedPlayerState();
     if (profile.role === "owner") {
       await loadOwnerUsers();
       await loadStorageSettings();
@@ -583,7 +718,7 @@
     if (
       federationBusy ||
       !instanceId ||
-      !window.confirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.")
+      !(await askConfirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.", "Bloquear"))
     ) return;
     federationBusy = true;
     federationStatus = "";
@@ -722,7 +857,7 @@
         row.user.instance_id === friend.user.instance_id
     );
     if (!share || friendsBusy) return;
-    if (!window.confirm(`¿Dejar de compartir tu biblioteca con ${friend.user.display_name}?`)) return;
+    if (!(await askConfirm(`¿Dejar de compartir tu biblioteca con ${friend.user.display_name}?`, "Dejar de compartir"))) return;
     friendsBusy = true;
     friendsStatus = "";
     try {
@@ -781,12 +916,12 @@
   const unblockRemoteFriend = (row) => friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "DELETE" }, `${row.user.display_name} ya no está bloqueado.`);
 
   async function removeRemoteFriend(row) {
-    if (!window.confirm(`¿Quitar a ${row.user.display_name} de tus amigos?`)) return;
+    if (!(await askConfirm(`¿Quitar a ${row.user.display_name} de tus amigos?`, "Quitar"))) return;
     await friendAction(`/api/friends/remote/${row.request_id}`, { method: "DELETE" }, `${row.user.display_name} ya no es tu amigo.`);
   }
 
   async function blockRemoteFriend(row) {
-    if (!window.confirm(`¿Bloquear a ${row.user.display_name}? No podréis enviaros solicitudes.`)) return;
+    if (!(await askConfirm(`¿Bloquear a ${row.user.display_name}? No podréis enviaros solicitudes.`, "Bloquear"))) return;
     await friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "POST" }, `${row.user.display_name} está bloqueado.`);
   }
 
@@ -833,12 +968,12 @@
   }
 
   async function removeFriend(account) {
-    if (!window.confirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`)) return;
+    if (!(await askConfirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`, "Quitar"))) return;
     await friendAction(`/api/friends/${account.id}`, { method: "DELETE" }, `${account.display_name} ya no es tu amigo.`);
   }
 
   async function blockFriend(account) {
-    if (!window.confirm(`¿Bloquear a ${account.display_name}? No podréis enviaros solicitudes ni ver las playlists compartidas de la otra persona.`)) return;
+    if (!(await askConfirm(`¿Bloquear a ${account.display_name}? No podréis enviaros solicitudes ni ver las playlists compartidas de la otra persona.`, "Bloquear"))) return;
     await friendAction(`/api/friends/${account.id}/block`, { method: "POST" }, `${account.display_name} está bloqueado.`);
   }
 
@@ -1941,7 +2076,7 @@
   }
 
   async function deleteGuest(account) {
-    if (!window.confirm(`¿Eliminar la cuenta de ${account.display_name}? Se borrarán también sus canciones y playlists.`)) return;
+    if (!(await askConfirm(`¿Eliminar la cuenta de ${account.display_name}? Se borrarán también sus canciones y playlists.`, "Eliminar cuenta"))) return;
     await api(`/api/owner/users/${account.id}`, { method: "DELETE" });
     await loadOwnerUsers();
   }
@@ -2485,7 +2620,7 @@
     if (historyBusy) return;
     const scope = days ? `las escuchas de hace más de ${days} días` : "todo el historial de escucha";
     // Deleting plays rewrites the stats and the wrapped summary, so confirm first.
-    if (!window.confirm(`Se borrarán ${scope}. No se puede deshacer.`)) return;
+    if (!(await askConfirm(`Se borrarán ${scope}. No se puede deshacer.`, "Borrar historial"))) return;
     historyBusy = true;
     historyStatus = "";
     try {
@@ -2507,6 +2642,7 @@
       return;
     }
     if (currentTrack?.id !== track.id) flushListening();
+    resumeState = null;
     if (!playbackQueue.some((item) => item.id === track.id)) {
       playbackQueue = [track];
     }
@@ -2555,17 +2691,7 @@
   }
 
   function getNextQueueIndex() {
-    if (!playbackQueue.length) return -1;
-    if (shuffleMode) {
-      if (playbackQueue.length === 1) return 0;
-      const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-      const candidates = playbackQueue
-        .map((_, index) => index)
-        .filter((index) => index !== currentIndex);
-      return candidates[Math.floor(Math.random() * candidates.length)];
-    }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-    return currentIndex >= 0 ? (currentIndex + 1) % playbackQueue.length : 0;
+    return nextQueueIndex(playbackQueue, currentTrack?.id, { shuffle: shuffleMode });
   }
 
   function playNext() {
@@ -2614,18 +2740,34 @@
     shuffleMode = !shuffleMode;
   }
 
-  function enqueueTrack(track, front = false) {
+  function enqueueTrack(tracksOrTrack, front = false) {
+    const incoming = (Array.isArray(tracksOrTrack) ? tracksOrTrack : [tracksOrTrack]).filter(Boolean);
+    if (!incoming.length) return false;
     if (jamCode) {
-      return jamQueueTrack(track, front);
+      if (incoming.length === 1) return jamQueueTrack(incoming[0], front);
+      // Queue the batch one by one so the server keeps the arrival order.
+      return (async () => {
+        let succeeded = true;
+        for (const track of incoming) {
+          if (!(await jamQueueTrack(track, front))) succeeded = false;
+        }
+        return succeeded;
+      })();
     }
-    if (!front && playbackQueue.some((item) => item.id === track.id)) return false;
-    const others = playbackQueue.filter((item) => item.id !== track.id);
-    const currentIndex = others.findIndex((item) => item.id === currentTrack?.id);
-    if (front && currentIndex >= 0) others.splice(currentIndex + 1, 0, track);
-    else others.push(track);
-    playbackQueue = others;
-    if (!currentTrack) play(track);
+    const { queue, added } = addToQueue(playbackQueue, incoming, {
+      currentTrackId: currentTrack?.id,
+      front
+    });
+    if (!added.length) return false;
+    playbackQueue = queue;
+    if (!currentTrack) play(queue[0]);
     return true;
+  }
+
+  function reorderQueuedTrack(fromId, toId) {
+    playbackQueue = reorderQueue(playbackQueue, fromId, toId, {
+      currentTrackId: currentTrack?.id
+    });
   }
 
   function removeQueuedTrack(trackId) {
@@ -3114,9 +3256,15 @@
 
   // Keep the last partial session when the tab is hidden or closed.
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) flushListening({ keepalive: true });
+    if (document.hidden) {
+      flushListening({ keepalive: true });
+      persistPlayerState();
+    }
   });
-  window.addEventListener("pagehide", () => flushListening({ keepalive: true }));
+  window.addEventListener("pagehide", () => {
+    flushListening({ keepalive: true });
+    persistPlayerState();
+  });
 
   load().catch(() => {});
 </script>
@@ -3419,6 +3567,20 @@
           onDragEnd={endTrackDrag}
         />
       {:else if activeView === "library"}
+        {#if discoveryRecent.length || discoveryForYou.length}
+          <DiscoveryShelves
+            recent={discoveryRecent}
+            forYou={discoveryForYou}
+            {currentTrack}
+            {isPlaying}
+            onPlayTrack={playTrack}
+            onEnqueue={enqueueTrack}
+            onShare={(track) => openItemShare({ kind: "track", track_id: track.id, name: track.title })}
+          />
+        {/if}
+        {#if resumeState}
+          <ContinueListening resume={resumeState} onResume={resumeListening} onDismiss={dismissResume} />
+        {/if}
         <TrackGrid
           {visibleTracks}
           {currentTrack}
@@ -3572,6 +3734,8 @@
         onToggleQueue={() => showQueuePanel = !showQueuePanel}
         onToggleFavorite={toggleCurrentFavorite}
         onOpenArtist={() => openArtist(artistName(currentTrack))}
+        lyrics={lyricsText}
+        {lyricsState}
       />
     {/if}
     {#if showQueuePanel}
@@ -3585,8 +3749,17 @@
         onPlayTrack={playTrack}
         onRemove={removeQueuedTrack}
         onMove={moveQueuedTrack}
+        onReorder={reorderQueuedTrack}
         onClear={clearPlaybackQueue}
         onEnqueue={enqueueTrack}
+      />
+    {/if}
+    {#if confirmRequest}
+      <ConfirmDialog
+        message={confirmRequest.message}
+        confirmLabel={confirmRequest.confirmLabel}
+        danger={confirmRequest.danger}
+        onResolve={resolveConfirm}
       />
     {/if}
   </div>
