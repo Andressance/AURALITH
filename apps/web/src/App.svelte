@@ -3,6 +3,7 @@
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
   import { createFederation } from "./lib/federation.js";
+  import { createUploads } from "./lib/uploads.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -133,6 +134,36 @@
   let pendingUploadFiles = [];
   let uploadPlaylistIds = [];
   let uploadNewPlaylistName = "";
+  const uploads = createUploads({
+    api,
+    apiErrorMessage,
+    getSelectedPlaylistId: () => selectedPlaylistId,
+    isGenreLookupEnabled: () => genreLookupEnabled,
+    setError: (value) => { error = value; },
+    getUploading: () => uploading,
+    setUploading: (value) => { uploading = value; },
+    getProgress: () => uploadProgress,
+    setProgress: (value) => { uploadProgress = value; },
+    getQueue: () => uploadQueue,
+    setQueue: (value) => { uploadQueue = value; },
+    getShowPicker: () => showUploadPlaylistPicker,
+    setShowPicker: (value) => { showUploadPlaylistPicker = value; },
+    getPendingFiles: () => pendingUploadFiles,
+    setPendingFiles: (value) => { pendingUploadFiles = value; },
+    getPlaylistIds: () => uploadPlaylistIds,
+    setPlaylistIds: (value) => { uploadPlaylistIds = value; },
+    getNewPlaylistName: () => uploadNewPlaylistName,
+    setNewPlaylistName: (value) => { uploadNewPlaylistName = value; },
+    loadTracks,
+    refreshSelectedPlaylist: async () => {
+      if (!selectedPlaylistId) return;
+      await selectPlaylist(playlists.find((playlist) => playlist.id === selectedPlaylistId) || { id: selectedPlaylistId });
+    }
+  });
+  const upload = (event) => uploads.upload(event);
+  const toggleUploadPlaylist = (playlistId) => uploads.togglePlaylist(playlistId);
+  const confirmUploadPlaylist = () => uploads.confirmPlaylist();
+  const closeUploadPlaylistPicker = () => uploads.closePicker();
   let ownerUsers = [];
   let ownerInvitations = [];
   let invitationName = "";
@@ -1158,110 +1189,6 @@
     if (selectedPlaylist?.automatic) {
       selectedPlaylist = { ...selectedPlaylist, tracks: favorites };
     }
-  }
-
-  async function upload(event) {
-    const files = Array.from(event.target.files || []);
-    if (!files.length) return;
-    if (files.length > 1) {
-      pendingUploadFiles = files;
-      uploadPlaylistIds = [];
-      uploadNewPlaylistName = "";
-      showUploadPlaylistPicker = true;
-      event.target.value = "";
-      return;
-    }
-    await runUpload(files);
-  }
-
-  async function runUpload(files) {
-    if (!files?.length) return;
-    error = "";
-    uploading = true;
-    uploadQueue = files.map((file) => ({
-      name: file.name,
-      status: "pending",
-      detail: "En cola"
-    }));
-    uploadProgress = `0 de ${files.length} completadas`;
-
-    const uploadedTrackIds = [];
-    for (let index = 0; index < files.length; index += 1) {
-      const file = files[index];
-      uploadQueue = uploadQueue.map((item, itemIndex) =>
-        itemIndex === index
-          ? { ...item, status: "uploading", detail: "Subiendo..." }
-          : item
-      );
-      uploadProgress = `${index} de ${files.length} completadas`;
-      const form = new FormData();
-      form.append("file", file);
-      try {
-        const uploadedTrack = await api("/api/tracks", { method: "POST", body: form });
-        if (uploadedTrack.id) uploadedTrackIds.push(uploadedTrack.id);
-        if (selectedPlaylistId && uploadedTrack.id) {
-          await api(`/api/playlists/${selectedPlaylistId}/tracks/${uploadedTrack.id}`, { method: "POST" });
-        }
-        let genreDetail = "";
-        if (genreLookupEnabled && uploadedTrack.id && !uploadedTrack.genre) {
-          uploadQueue = uploadQueue.map((item, itemIndex) =>
-            itemIndex === index
-              ? { ...item, detail: "Subida completada; buscando género..." }
-              : item
-          );
-          try {
-            const result = await api(`/api/tracks/${uploadedTrack.id}/enrich-genre`, { method: "POST" });
-            genreDetail = result.found
-              ? ` · Género: ${result.track.genre}`
-              : " · Sin género en MusicBrainz";
-          } catch (cause) {
-            genreDetail = " · No se pudo consultar el género";
-            error = `La canción se subió, pero no se pudo consultar MusicBrainz: ${apiErrorMessage(cause)}`;
-          }
-        }
-        uploadQueue = uploadQueue.map((item, itemIndex) =>
-          itemIndex === index
-            ? {
-                ...item,
-                status: "done",
-                detail: `${uploadedTrack.duplicate ? "Ya estaba en la biblioteca" : "Subida completada"}${genreDetail}`
-              }
-            : item
-        );
-      } catch (cause) {
-        uploadQueue = uploadQueue.map((item, itemIndex) =>
-          itemIndex === index
-            ? { ...item, status: "error", detail: cause.message }
-            : item
-        );
-        error = "Algunas canciones no se pudieron subir.";
-      }
-    }
-    uploadProgress = `${files.length} de ${files.length} completadas`;
-    uploading = false;
-    if (uploadNewPlaylistName.trim() && uploadedTrackIds.length) {
-      await api("/api/playlists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: uploadNewPlaylistName.trim(), track_ids: uploadedTrackIds })
-      });
-    }
-    for (const playlistId of uploadPlaylistIds) {
-      if (uploadedTrackIds.length) {
-        await api(`/api/playlists/${playlistId}/tracks`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ track_ids: uploadedTrackIds })
-        });
-      }
-    }
-    uploadPlaylistIds = [];
-    uploadNewPlaylistName = "";
-    pendingUploadFiles = [];
-    await Promise.all([
-      loadTracks(),
-      selectedPlaylistId ? selectPlaylist(playlists.find((playlist) => playlist.id === selectedPlaylistId) || { id: selectedPlaylistId }) : Promise.resolve()
-    ]);
   }
 
   async function createPlaylist() {
@@ -2519,17 +2446,6 @@
     }
   }
 
-  function toggleUploadPlaylist(playlistId) {
-    uploadPlaylistIds = uploadPlaylistIds.includes(playlistId)
-      ? uploadPlaylistIds.filter((id) => id !== playlistId)
-      : [...uploadPlaylistIds, playlistId];
-  }
-
-  async function confirmUploadPlaylist() {
-    showUploadPlaylistPicker = false;
-    await runUpload(pendingUploadFiles);
-  }
-
   function seek(event) {
     if (!audio || !duration) return;
     const next = Number(event.currentTarget.value);
@@ -2938,11 +2854,6 @@
       keepalive,
       body: JSON.stringify({ track_id: track.id, seconds })
     }).catch(() => {});
-  }
-
-  function closeUploadPlaylistPicker() {
-    showUploadPlaylistPicker = false;
-    pendingUploadFiles = [];
   }
 
   setupMediaSession();
