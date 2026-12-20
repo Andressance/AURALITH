@@ -7,6 +7,7 @@
   import { createStats } from "./lib/stats.js";
   import { createPlaylists } from "./lib/playlists.js";
   import { createJam as createJamSession } from "./lib/jam.js";
+  import { createListening, readPlayCounts } from "./lib/listening.js";
   import {
     cycleLoopMode as nextLoopMode,
     enqueue,
@@ -267,7 +268,7 @@
   let searchInput;
   let mainPanel;
   let nowPlayingOpen = false;
-  let playCounts = loadPlayCounts();
+  let playCounts = readPlayCounts(window.localStorage);
   let wrapped = null;
   let wrappedYears = [];
   let wrappedYear = new Date().getFullYear();
@@ -306,6 +307,23 @@
   let listenedTrack = null;
   let listenedSeconds = 0;
   let listenedAt = 0;
+  const listening = createListening({
+    getBaseUrl: () => API_BASE,
+    getToken: () => sessionToken,
+    getCurrentTrack: () => currentTrack,
+    getPlayCounts: () => playCounts,
+    setPlayCounts: (value) => { playCounts = value; },
+    getListenedTrack: () => listenedTrack,
+    setListenedTrack: (value) => { listenedTrack = value; },
+    getListenedSeconds: () => listenedSeconds,
+    setListenedSeconds: (value) => { listenedSeconds = value; },
+    getListenedAt: () => listenedAt,
+    setListenedAt: (value) => { listenedAt = value; },
+    storage: window.localStorage
+  });
+  const recordPlay = (track) => listening.recordPlay(track);
+  const trackListening = (element) => listening.trackListening(element);
+  const flushListening = (options) => listening.flushListening(options);
   let historyBusy = false;
   let historyStatus = "";
   let storageSettings = null;
@@ -2193,24 +2211,6 @@
     play(playable[0]);
   }
 
-  function loadPlayCounts() {
-    try {
-      return JSON.parse(localStorage.getItem("auralith_play_counts") || "{}") || {};
-    } catch {
-      return {};
-    }
-  }
-
-  function recordPlay(track) {
-    // Remote tracks belong to another instance: they must not enter the local
-    // play counts, favorites or listening history.
-    if (!track?.id || track.remote || track.offline) return;
-    playCounts = { ...playCounts, [track.id]: (playCounts[track.id] || 0) + 1 };
-    try {
-      localStorage.setItem("auralith_play_counts", JSON.stringify(playCounts));
-    } catch {}
-  }
-
   async function toggleCurrentFavorite() {
     if (!currentTrack) return;
     if (currentTrack.offline) {
@@ -2222,43 +2222,6 @@
       return;
     }
     return toggleFavorite(currentTrack);
-  }
-
-  // Listening time is measured from the media element, so seeks and buffering do not
-  // count as minutes. One report is sent per track session.
-  function trackListening(element) {
-    // Listening time is reported to this instance only; a remote track counts
-    // on the instance that owns it, not here.
-    if (!currentTrack || currentTrack.remote || element.paused) return;
-    if (!listenedTrack || listenedTrack.id !== currentTrack.id) {
-      flushListening();
-      listenedTrack = currentTrack;
-      listenedSeconds = 0;
-      listenedAt = element.currentTime;
-      return;
-    }
-    const delta = element.currentTime - listenedAt;
-    listenedAt = element.currentTime;
-    if (delta > 0 && delta <= 5) listenedSeconds += delta;
-  }
-
-  function flushListening({ keepalive = false } = {}) {
-    const track = listenedTrack;
-    const seconds = Math.round(listenedSeconds);
-    listenedTrack = null;
-    listenedSeconds = 0;
-    listenedAt = 0;
-    // Very short previews are noise, and the API rejects them anyway.
-    if (!track || track.remote || track.offline || seconds < 5) return Promise.resolve();
-    const headers = new Headers({ "Content-Type": "application/json" });
-    if (sessionToken) headers.set("Authorization", `Bearer ${sessionToken}`);
-    return fetch(`${API_BASE}/api/stats/plays`, {
-      method: "POST",
-      headers,
-      credentials: "include",
-      keepalive,
-      body: JSON.stringify({ track_id: track.id, seconds })
-    }).catch(() => {});
   }
 
   setupMediaSession();
