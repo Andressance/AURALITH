@@ -3891,7 +3891,7 @@ body { background: var(--bg); }
 
 /* Mobile touch targets --------------------------------------------------- */
 @media (max-width: 760px) {
-  :root { --mobile-player-height: 136px; }
+  :root { --mobile-player-height: 156px; }
   body { overflow-x: clip; }
   .sidebar { padding-top: calc(12px + env(safe-area-inset-top)); }
   .main-panel { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
@@ -3930,12 +3930,9 @@ body { background: var(--bg); }
   .selection-bar.player-visible { bottom: calc(var(--mobile-player-height) + 4px + env(safe-area-inset-bottom)); }
   .upload-panel { max-height: 52vh; }
   .queue-panel { max-height: min(58vh, 440px); }
-  .mobile-profile-button {
-    width: 44px;
-    height: 44px;
-    left: 7px;
-    bottom: calc(var(--mobile-player-height) + 8px + env(safe-area-inset-bottom));
-  }
+  /* The sidebar already has a profile button, and this floating copy covered
+     the queue panel and other sheets on phones. */
+  .mobile-profile-button { display: none !important; }
   .profile-actions { bottom: calc(var(--mobile-player-height) + 8px + env(safe-area-inset-bottom)); }
   .selection-bar button { min-height: 44px; }
 
@@ -4003,12 +4000,20 @@ body { background: var(--bg); }
   .np-control { width: 48px; height: 48px; }
   .np-controls { gap: 2px; }
   .np-timeline input { height: 44px; }
-  .np-artist { min-height: 32px; display: flex; align-items: center; }
+  .np-artist { min-height: 44px; display: flex; align-items: center; }
   .np-artist-card { min-height: 56px; }
+  .share-playlist { min-height: 44px; padding: 10px 16px; }
+  .hero-cover label { min-width: 44px; min-height: 44px; display: grid; place-items: center; }
 
   /* Forms, login and small buttons. */
   .login-shell button, .login-shell input { min-height: 46px; font-size: 16px; }
   .playlist-create input { min-height: 44px; font-size: 16px; }
   .friends-actions button, .share-friends button, .remote-profile-visibility button { min-height: 44px; }
   .row-action, .track-play, .nav-item { min-width: 44px; min-height: 44px; }
+  .sidebar .brand { min-width: 44px; min-height: 44px; justify-content: center; }
+  .search-box { height: 48px; }
+  .search-box input { min-height: 44px; }
+  .track-select { width: 44px; height: 44px; display: grid; place-items: center; }
+  .track-select input { width: 22px; height: 22px; }
+  .track-artist { min-height: 44px; display: flex; align-items: center; }
 }
