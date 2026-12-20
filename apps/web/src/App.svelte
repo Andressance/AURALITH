@@ -6,6 +6,16 @@
   import { createUploads } from "./lib/uploads.js";
   import { createStats } from "./lib/stats.js";
   import { createPlaylists } from "./lib/playlists.js";
+  import {
+    cycleLoopMode as nextLoopMode,
+    enqueue,
+    moveUpcomingTrack,
+    nextTrackIndex,
+    previousTrackIndex,
+    remoteRetryGuard,
+    remoteStreamEndpoint,
+    shouldAdvanceAfterEnd
+  } from "./lib/playback.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -1303,13 +1313,7 @@
   async function refreshRemoteStream(track) {
     if (!track?.remote) return false;
     const resumeAt = Number(audio?.currentTime) || 0;
-    const endpoint = track.remote.public_instance_id
-      ? `/api/remote-playlists/public/${encodeURIComponent(track.remote.public_instance_id)}/${track.remote.public_playlist_id}/tracks/${track.remote.track_id}/stream-url`
-      : track.remote.playlist_id
-      ? `/api/remote-playlists/${track.remote.playlist_id}/tracks/${track.remote.track_id}/stream-url`
-      : track.remote.library_id
-        ? `/api/remote-library/${track.remote.library_id}/tracks/${track.remote.track_id}/stream-url`
-        : `/api/remote-items/${track.remote.item_id}/tracks/${track.remote.track_id}/stream-url`;
+    const endpoint = remoteStreamEndpoint(track.remote);
     try {
       const grant = await api(endpoint, { method: "POST" });
       const updated = { ...track, stream_url: grant.stream_url };
@@ -1343,16 +1347,13 @@
     }
     // A grant expires while paused, seeking or buffering: ask for a fresh one and
     // resume. A track the source stopped sharing must fail once, not in a loop.
-    const now = Date.now();
-    if (now - remoteRetryWindowStart > 30000) {
-      remoteRetryWindowStart = now;
-      remoteRetryCount = 0;
-    }
-    if (remoteRetryCount >= 3) {
+    const guard = remoteRetryGuard(remoteRetryCount, remoteRetryWindowStart, Date.now());
+    remoteRetryCount = guard.count;
+    remoteRetryWindowStart = guard.windowStart;
+    if (!guard.allow) {
       error = "La pista remota ya no está disponible.";
       return;
     }
-    remoteRetryCount += 1;
     await refreshRemoteStream(track);
   }
 
@@ -2134,26 +2135,12 @@
     }
   }
 
-  function getNextQueueIndex() {
-    if (!playbackQueue.length) return -1;
-    if (shuffleMode) {
-      if (playbackQueue.length === 1) return 0;
-      const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-      const candidates = playbackQueue
-        .map((_, index) => index)
-        .filter((index) => index !== currentIndex);
-      return candidates[Math.floor(Math.random() * candidates.length)];
-    }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-    return currentIndex >= 0 ? (currentIndex + 1) % playbackQueue.length : 0;
-  }
-
   function playNext() {
     if (jamCode) {
       jamControl("next");
       return;
     }
-    const index = getNextQueueIndex();
+    const index = nextTrackIndex(playbackQueue, currentTrack?.id, shuffleMode);
     if (index >= 0) play(playbackQueue[index]);
   }
 
@@ -2185,9 +2172,8 @@
       audio.currentTime = 0;
       return;
     }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-    const index = currentIndex > 0 ? currentIndex - 1 : playbackQueue.length - 1;
-    play(playbackQueue[index]);
+    const index = previousTrackIndex(playbackQueue, currentTrack?.id);
+    if (index >= 0) play(playbackQueue[index]);
   }
 
   function toggleShuffle() {
@@ -2198,12 +2184,9 @@
     if (jamCode) {
       return jamQueueTrack(track, front);
     }
-    if (!front && playbackQueue.some((item) => item.id === track.id)) return false;
-    const others = playbackQueue.filter((item) => item.id !== track.id);
-    const currentIndex = others.findIndex((item) => item.id === currentTrack?.id);
-    if (front && currentIndex >= 0) others.splice(currentIndex + 1, 0, track);
-    else others.push(track);
-    playbackQueue = others;
+    const result = enqueue(playbackQueue, track, { front, currentId: currentTrack?.id });
+    if (!result.changed) return false;
+    playbackQueue = result.queue;
     if (!currentTrack) play(track);
     return true;
   }
@@ -2213,22 +2196,8 @@
   }
 
   function moveQueuedTrack(trackId, direction) {
-    const index = playbackQueue.findIndex((track) => track.id === trackId);
-    const firstUpcomingIndex = currentQueueIndex >= 0
-      ? currentQueueIndex + 1
-      : 0;
-    const destination = index + direction;
-    if (
-      index < firstUpcomingIndex ||
-      destination < firstUpcomingIndex ||
-      destination >= playbackQueue.length
-    ) {
-      return;
-    }
-    const nextQueue = [...playbackQueue];
-    const [track] = nextQueue.splice(index, 1);
-    nextQueue.splice(destination, 0, track);
-    playbackQueue = nextQueue;
+    const nextQueue = moveUpcomingTrack(playbackQueue, currentTrack?.id, trackId, direction);
+    if (nextQueue !== playbackQueue) playbackQueue = nextQueue;
   }
 
   function clearPlaybackQueue() {
@@ -2236,7 +2205,7 @@
   }
 
   function cycleLoopMode() {
-    loopMode = loopMode === "off" ? "all" : loopMode === "all" ? "one" : "off";
+    loopMode = nextLoopMode(loopMode);
   }
 
   function handleTrackEnded() {
@@ -2257,8 +2226,7 @@
       }
       return;
     }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
-    if (loopMode === "all" || currentIndex < playbackQueue.length - 1) {
+    if (shouldAdvanceAfterEnd(playbackQueue, currentTrack?.id, loopMode) === "next") {
       playNext();
     }
   }
