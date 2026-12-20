@@ -22,6 +22,9 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,13 +33,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - name: Install dependencies
-        working-directory: apps/web
-        run: npm ci
+        run: npm ci --no-audit --no-fund
       - name: Test
-        working-directory: apps/web
         run: npm test
       - name: Build
-        working-directory: apps/web
         run: npm run build
 
   docker:

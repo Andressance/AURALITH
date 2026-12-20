@@ -13,6 +13,7 @@ from mutagen import File as MutagenFile
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from apps.api.core.lyrics import MAX_LYRICS_BYTES, extract_lyrics
 from apps.api.core.audio_validation import validate_audio
 from apps.api.core.playlist_import import normalize_isrc
 from apps.api.deps import current_user, db_session, is_track_hidden, media_user
@@ -280,6 +281,30 @@ def stream_track(
     # for minutes and must not keep a database connection checked out.
     db.close()
     return audio_stream_response(track, range_header)
+
+@router.get("/api/tracks/{track_id}/lyrics")
+def track_lyrics(
+    track_id: int,
+    db: Annotated[Session, Depends(db_session)],
+    user: Annotated[User, Depends(current_user)],
+):
+    track = db.scalar(select(Track).where(Track.id == track_id))
+    if not track or is_track_hidden(db, user, track_id):
+        raise HTTPException(status_code=404, detail="Track not found")
+    stored_path = track.stored_path
+    # Release the connection before reading the file from storage.
+    db.close()
+    try:
+        with storage.open(stored_path) as source:
+            content = source.read(MAX_LYRICS_BYTES + 1)
+    except Exception:
+        return {"lyrics": None}
+    try:
+        lyrics = extract_lyrics(content[:MAX_LYRICS_BYTES])
+    except Exception:
+        lyrics = None
+    return {"lyrics": lyrics}
+
 
 @router.delete("/api/tracks/{track_id}")
 def delete_track(

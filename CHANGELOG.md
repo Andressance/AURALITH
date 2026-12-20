@@ -30,6 +30,27 @@ All notable changes to Auralith are documented here. The format follows
 
 ### Added
 
+- Mobile touch pass: every control in the player, queue, playlist rows, song
+  lists, library cards, full-screen player and forms has a target of at least
+  44 x 44 px, floating panels clear the taller bottom player and the home
+  indicator, and the native `confirm()` boxes are replaced by an accessible
+  in-app dialog that traps focus and closes on Escape. The full-screen player
+  moves focus inside itself and restores it on close, and play buttons have
+  proper labels.
+- The player remembers what was playing: queue order, current track, position,
+  shuffle and loop mode are stored (ids only, never signed stream URLs) and a
+  "Seguir escuchando" card offers to resume after a reload.
+- Embedded lyrics: `GET /api/tracks/{id}/lyrics` reads USLT/TXXX tags from MP3
+  and LYRICS comments from other formats without any external service, and the
+  full-screen player shows them with a "Letra" toggle.
+- "Escuchado hace poco" and "Para ti" shelves on the home page, built from this
+  account's own listening history (`GET /api/stats/discovery`); hidden tracks
+  stay out and recently played tracks are not suggested again.
+- The queue panel accepts drag-and-drop reordering of upcoming tracks (the
+  playing track and the ones before it never move), with keyboard accessible
+  move buttons kept alongside.
+- Web CI: a new job installs the web dependencies, runs `npm test` and builds
+  the app; `apps/web/package.json` now has a `test` script.
 - An automatic "Canciones que me gustan" playlist in the sidebar and playlist
   library, kept in sync with favorites. Queue and favorite actions now give a brief
   animated confirmation after they succeed, with reduced-motion support.

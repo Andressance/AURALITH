@@ -24,15 +24,54 @@
   export let onOpenArtist;
   // Remote tracks are not favorites on this instance.
   export let canFavorite = true;
+  export let lyrics = null;
+  export let lyricsState = "idle";
+
+  let showLyrics = false;
+  let lastTrackId = null;
+  // Close the lyrics when the track changes so they never show the wrong song.
+  $: if (currentTrack?.id !== lastTrackId) {
+    lastTrackId = currentTrack?.id ?? null;
+    showLyrics = false;
+  }
 
   let dragOffset = 0;
   let dragStart = null;
   let sheet;
+  let view;
+  let previousFocus = null;
   let favoriteFeedback = false;
   let favoriteFeedbackTimer;
 
   // Listeners are attached outside the template: the sheet is a container, not a
   // control, and Svelte asks for an interactive role on elements with touch handlers.
+  // Keep keyboard focus inside the full-screen player: it covers the page, so
+  // Tab must not wander into controls that are hidden behind it.
+  function trapFocus(event) {
+    if (event.key !== "Tab" || !view) return;
+    const focusable = [...view.querySelectorAll(
+      "button:not(:disabled), input:not(:disabled), [href], [tabindex]:not([tabindex='-1'])"
+    )].filter((element) => element.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || !view.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  onMount(() => {
+    previousFocus = document.activeElement;
+    view?.querySelector(".np-icon")?.focus();
+    return () => {
+      if (previousFocus && typeof previousFocus.focus === "function") previousFocus.focus();
+    };
+  });
+
   onMount(() => {
     if (!sheet) return;
     sheet.addEventListener("touchstart", startDrag, { passive: true });
@@ -52,6 +91,7 @@
 
   function handleKeydown(event) {
     if (event.key === "Escape") onClose();
+    trapFocus(event);
   }
 
   function startDrag(event) {
@@ -88,7 +128,7 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<div class="now-playing-view" role="dialog" aria-modal="true" aria-label={`Reproduciendo ${title}`}>
+<div class="now-playing-view" role="dialog" aria-modal="true" aria-label={`Reproduciendo ${title}`} bind:this={view}>
   <div class="np-backdrop" aria-hidden="true">
     {#if currentTrack?.cover_url}
       <img src={assetUrl(currentTrack.cover_url)} alt="" />
@@ -109,13 +149,15 @@
     </header>
 
     <section class="np-stage">
-      <div class="np-cover">
-        {#if currentTrack?.cover_url}
-          <img src={assetUrl(currentTrack.cover_url)} alt={`Portada de ${album}`} onerror={hideBrokenImage} />
-        {:else}
-          <span>♫</span>
-        {/if}
-      </div>
+      {#if !showLyrics}
+        <div class="np-cover">
+          {#if currentTrack?.cover_url}
+            <img src={assetUrl(currentTrack.cover_url)} alt={`Portada de ${album}`} onerror={hideBrokenImage} />
+          {:else}
+            <span>♫</span>
+          {/if}
+        </div>
+      {/if}
 
       <div class="np-meta">
         <div class="np-titles">
@@ -133,6 +175,20 @@
           title={canFavorite ? (favorite ? "Quitar de favoritos" : "Añadir a favoritos") : "No disponible para pistas de otras instancias"}
         >{canFavorite && favorite ? "✓" : "♡"}</button>
       </div>
+
+      {#if showLyrics}
+        <div class="np-lyrics" role="region" aria-label="Letra de la canción" tabindex="0">
+          {#if lyricsState === "loading"}
+            <p class="np-lyrics-note">Cargando letra…</p>
+          {:else if lyrics}
+            <p class="np-lyrics-text">{lyrics}</p>
+          {:else if lyricsState === "error"}
+            <p class="np-lyrics-note">No se pudo cargar la letra. Inténtalo de nuevo.</p>
+          {:else}
+            <p class="np-lyrics-note">Esta canción no trae letra incrustada.</p>
+          {/if}
+        </div>
+      {/if}
 
       <div class="np-timeline">
         <input
@@ -163,15 +219,23 @@
         >{loopMode === "one" ? "↻1" : "↻"}</button>
       </div>
 
-      {#if Number.isFinite(volume)}
-        <div class="np-utility">
+      <div class="np-utility">
+        <button
+          class="np-lyric-toggle"
+          class:active={showLyrics}
+          aria-pressed={showLyrics}
+          aria-label={showLyrics ? "Ocultar letra" : "Ver letra"}
+          onclick={() => (showLyrics = !showLyrics)}
+        >Letra</button>
+        {#if Number.isFinite(volume)}
           <label class="np-volume">
             <span aria-hidden="true">Vol</span>
             <input aria-label="Volumen" type="range" min="0" max="1" step="0.05" value={volume} oninput={onVolume} />
           </label>
-        </div>
-      {/if}
+        {/if}
+      </div>
 
+      {#if !showLyrics}
       <button class="np-artist-card" onclick={onOpenArtist}>
         <span class="np-artist-art">
           {#if currentTrack?.cover_url}
@@ -186,6 +250,7 @@
         </span>
         <span class="np-chevron" aria-hidden="true">›</span>
       </button>
+      {/if}
     </section>
   </div>
 </div>

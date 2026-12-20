@@ -38,12 +38,17 @@
   </div>
   <div class="player-center">
     <div class="player-controls">
-      <button class:active={shuffleMode} onclick={onToggleShuffle} aria-label="Aleatorio" title="Aleatorio">⇄</button>
+      <button class:active={shuffleMode} onclick={onToggleShuffle} aria-label="Aleatorio" aria-pressed={shuffleMode} title="Aleatorio">⇄</button>
       <button onclick={onPrevious} aria-label="Anterior" title="Anterior">↤</button>
-      <button class="player-toggle" onclick={onTogglePlayback}>{isPlaying ? "Ⅱ" : "▶"}</button>
+      <button
+        class="player-toggle"
+        onclick={onTogglePlayback}
+        aria-label={isPlaying ? "Pausar" : "Reproducir"}
+        title={isPlaying ? "Pausar" : "Reproducir"}
+      >{isPlaying ? "Ⅱ" : "▶"}</button>
       <button onclick={onNext} aria-label="Siguiente" title="Siguiente">↦</button>
-      <button class:active={showQueuePanel} onclick={onToggleQueue} aria-label={`Cola de reproducción (${queueLength})`} title="Cola de reproducción">≡</button>
-      <button class:active={loopMode !== "off"} onclick={onCycleLoop} aria-label="Modo bucle" title={loopMode === "off" ? "Bucle desactivado" : loopMode === "all" ? "Repetir lista" : "Repetir canción"}>
+      <button class:active={showQueuePanel} onclick={onToggleQueue} aria-label={`Cola de reproducción (${queueLength})`} aria-pressed={showQueuePanel} title="Cola de reproducción">≡</button>
+      <button class:active={loopMode !== "off"} onclick={onCycleLoop} aria-label="Modo bucle" aria-pressed={loopMode !== "off"} title={loopMode === "off" ? "Bucle desactivado" : loopMode === "all" ? "Repetir lista" : "Repetir canción"}>
         {loopMode === "one" ? "↻1" : "↻"}
       </button>
     </div>

@@ -1415,3 +1415,100 @@ def test_listening_history_export_and_retention():
     assert anonymous.delete(
         "/api/stats/plays", params={"everything": "true"}
     ).status_code == 401
+
+
+def test_track_lyrics_reads_embedded_tags():
+    login()
+    from mutagen.id3 import ID3, USLT
+
+    frames = (b"\xff\xfb\x90\x64" + b"\x00" * 413) * 4
+    buffer = BytesIO()
+    tags = ID3()
+    tags.add(USLT(encoding=3, lang="spa", desc="", text="Una letra\ncon dos líneas"))
+    tags.save(buffer)
+    key = "lyrics-track.mp3"
+    storage.upload(key, buffer.getvalue() + frames, "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+
+        owner = db.query(User).filter(User.username == "owner").first()
+        track = Track(
+            user_id=owner.id,
+            title="Lyrics test",
+            sha256="lyrics-test",
+            file_name="lyrics.mp3",
+            stored_path=key,
+            mime_type="audio/mpeg",
+        )
+        db.add(track)
+        db.commit()
+        track_id = track.id
+
+    response = client.get(f"/api/tracks/{track_id}/lyrics")
+    assert response.status_code == 200
+    assert response.json() == {"lyrics": "Una letra\ncon dos líneas"}
+
+    # A track whose file has no tags answers with no lyrics instead of failing.
+    plain_key = "no-lyrics-track.mp3"
+    storage.upload(plain_key, b"plain audio bytes", "audio/mpeg")
+    with SessionLocal() as db:
+        from apps.api.models import User
+
+        owner = db.query(User).filter(User.username == "owner").first()
+        plain = Track(
+            user_id=owner.id,
+            title="No lyrics",
+            sha256="no-lyrics-test",
+            file_name="plain.mp3",
+            stored_path=plain_key,
+            mime_type="audio/mpeg",
+        )
+        db.add(plain)
+        db.commit()
+        plain_id = plain.id
+    assert client.get(f"/api/tracks/{plain_id}/lyrics").json() == {"lyrics": None}
+
+    assert client.get("/api/tracks/999999/lyrics").status_code == 404
+    assert TestClient(app).get(f"/api/tracks/{track_id}/lyrics").status_code == 401
+
+
+def test_discovery_returns_recent_and_for_you_tracks():
+    login()
+    with SessionLocal() as db:
+        from apps.api.models import User
+
+        owner = db.query(User).filter(User.username == "owner").first()
+
+        def make(title: str, artist: str, genre: str) -> int:
+            track = Track(
+                user_id=owner.id,
+                title=title,
+                artist=artist,
+                genre=genre,
+                sha256=f"discovery-{title}",
+                file_name=f"{title}.mp3",
+                stored_path=f"discovery-{title}.mp3",
+                mime_type="audio/mpeg",
+            )
+            db.add(track)
+            db.commit()
+            return track.id
+
+        played_id = make("Disco Sonada", "Banda Disco", "Indie")
+        same_artist_id = make("Disco Otra", "Banda Disco", "Indie")
+        same_genre_id = make("Disco Genero", "Otra Banda", "Indie")
+
+    recorded = client.post("/api/stats/plays", json={"track_id": played_id, "seconds": 60})
+    assert recorded.status_code == 200
+
+    response = client.get("/api/stats/discovery")
+    assert response.status_code == 200
+    data = response.json()
+    recent_ids = [track["id"] for track in data["recent"]]
+    for_you_ids = [track["id"] for track in data["for_you"]]
+    assert recent_ids[0] == played_id
+    assert played_id not in for_you_ids
+    assert same_artist_id in for_you_ids
+    assert same_genre_id in for_you_ids
+    assert all("stream_url" in track for track in data["for_you"])
+    assert TestClient(app).get("/api/stats/discovery").status_code == 401
