@@ -6,6 +6,7 @@
   import { createUploads } from "./lib/uploads.js";
   import { createStats } from "./lib/stats.js";
   import { createPlaylists } from "./lib/playlists.js";
+  import { createJam as createJamSession } from "./lib/jam.js";
   import {
     cycleLoopMode as nextLoopMode,
     enqueue,
@@ -51,13 +52,10 @@
   let jamCode = "";
   let jamJoinCode = "";
   let jamState = null;
-  let jamSocket = null;
   let remoteJamId = null;
   let remoteJamPlaylistId = null;
   let remoteJamPlaylistTracks = [];
   let remoteJams = [];
-  let remoteJamPoller = null;
-  let remoteJamPolling = false;
   let jamInvitePlaylistId = "";
   let jamInviteFriendKey = "";
   let jamInviteStatus = "";
@@ -346,6 +344,50 @@
   let friendUsername = "";
   let libraryShares = [];
   $: jamRemoteFriends = friends?.remote?.friends?.map((entry) => entry.user) || [];
+  const jam = createJamSession({
+    api,
+    apiErrorMessage,
+    getBaseUrl: () => API_BASE || window.location.origin,
+    getToken: () => sessionToken,
+    storage: window.localStorage,
+    getJamCode: () => jamCode,
+    setJamCode: (value) => { jamCode = value; },
+    getJoinCode: () => jamJoinCode,
+    setJoinCode: (value) => { jamJoinCode = value; },
+    getJamState: () => jamState,
+    setJamState: (value) => { jamState = value; },
+    getRemoteJamId: () => remoteJamId,
+    setRemoteJamId: (value) => { remoteJamId = value; },
+    getRemoteJamPlaylistId: () => remoteJamPlaylistId,
+    setRemoteJamPlaylistId: (value) => { remoteJamPlaylistId = value; },
+    setRemoteJamPlaylistTracks: (value) => { remoteJamPlaylistTracks = value; },
+    getRemoteJams: () => remoteJams,
+    getRemotePlaylists: () => remotePlaylists,
+    getInvitePlaylistId: () => jamInvitePlaylistId,
+    getInviteFriendKey: () => jamInviteFriendKey,
+    setInviteFriendKey: (value) => { jamInviteFriendKey = value; },
+    setInviteStatus: (value) => { jamInviteStatus = value; },
+    getJamRemoteFriends: () => jamRemoteFriends,
+    getCurrentTrack: () => currentTrack,
+    setJamError: (value) => { jamError = value; },
+    applyPlayback: (state) => applyJamPlayback(state),
+    pauseAudio: () => { if (audio) audio.pause(); },
+    loadRemoteJams
+  });
+  const connectJamSocket = () => jam.connectSocket();
+  const closeJamSocket = () => jam.closeSocket();
+  const leaveJamLocal = () => jam.leaveLocal();
+  const resumeJam = () => jam.resume();
+  const leaveJam = () => jam.leave();
+  const joinRemoteJam = (invite) => jam.joinRemote(invite);
+  const inviteRemoteJam = () => jam.inviteRemote();
+  const createJam = () => jam.create();
+  const joinJam = () => jam.join();
+  const jamControl = (action, extra) => jam.control(action, extra);
+  const jamQueueTrack = (track, front) => jam.queueTrack(track, front);
+  const jamMoveQueueItem = (item, direction) => jam.moveQueueItem(item, direction);
+  const jamRemoveQueueItem = (item) => jam.removeQueueItem(item);
+  const endJam = () => jam.end();
 
   function navigateView(view) {
     const path = view === "library" ? "/" : `/${view}`;
@@ -1633,219 +1675,6 @@
     }
   }
 
-  function connectJamSocket() {
-    closeJamSocket();
-    if (!jamCode) return;
-    if (remoteJamId) {
-      refreshRemoteJam();
-      remoteJamPoller = setInterval(refreshRemoteJam, 1800);
-      return;
-    }
-    const base = API_BASE || window.location.origin;
-    const socket = new WebSocket(`${base.replace(/^http/, "ws")}/ws/jam/${jamCode}`);
-    jamSocket = socket;
-    socket.onopen = () => socket.send(JSON.stringify({ token: sessionToken }));
-    socket.onmessage = (event) => {
-      let message;
-      try {
-        message = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (message.type === "state") {
-        // The server sends the whole jam after every change, so the queue never drifts.
-        jamState = message.state;
-        applyJamPlayback(message.state);
-      } else if (message.type === "participants") {
-        jamState = { ...jamState, participants: message.participants };
-      } else if (message.type === "ended") {
-        leaveJamLocal();
-        jamError = "El anfitrión terminó el jam";
-      }
-    };
-    socket.onclose = () => {
-      if (jamSocket === socket) jamSocket = null;
-    };
-  }
-
-  function closeJamSocket() {
-    if (jamSocket) {
-      jamSocket.onclose = null;
-      jamSocket.close();
-      jamSocket = null;
-    }
-    if (remoteJamPoller) {
-      clearInterval(remoteJamPoller);
-      remoteJamPoller = null;
-    }
-  }
-
-  function leaveJamLocal() {
-    closeJamSocket();
-    localStorage.removeItem("auralith_jam");
-    localStorage.removeItem("auralith_remote_jam");
-    jamCode = "";
-    jamState = null;
-    remoteJamId = null;
-    remoteJamPlaylistId = null;
-    remoteJamPlaylistTracks = [];
-  }
-
-  async function resumeJam() {
-    const storedRemoteId = Number(localStorage.getItem("auralith_remote_jam"));
-    if (Number.isInteger(storedRemoteId) && storedRemoteId > 0) {
-      try {
-        const result = await api(`/api/remote-jams/${storedRemoteId}/state`);
-        const invite = remoteJams.find((item) => item.id === storedRemoteId);
-        remoteJamId = storedRemoteId;
-        remoteJamPlaylistId = invite?.playlist_id || result.state?.playlist_id;
-        if (remoteJamPlaylistId) {
-          const playlist = await api(`/api/remote-playlists/${remoteJamPlaylistId}`);
-          remoteJamPlaylistTracks = playlist.tracks || [];
-        }
-        jamCode = result.state?.code || invite?.code || "";
-        jamState = result.state;
-        connectJamSocket();
-      } catch {
-        leaveJamLocal();
-      }
-      return;
-    }
-    const stored = localStorage.getItem("auralith_jam");
-    if (!stored) return;
-    try {
-      const result = await api("/api/jams/join", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code: stored })
-      });
-      jamCode = result.code;
-      jamState = result.state;
-      connectJamSocket();
-    } catch {
-      localStorage.removeItem("auralith_jam");
-    }
-  }
-
-  async function leaveJam() {
-    if (remoteJamId) {
-      try {
-        await api(`/api/remote-jams/${remoteJamId}/leave`, { method: "POST" });
-      } catch (cause) {
-        jamError = apiErrorMessage(cause);
-      }
-      await loadRemoteJams();
-    }
-    leaveJamLocal();
-    if (audio) audio.pause();
-  }
-
-  async function refreshRemoteJam() {
-    if (!remoteJamId || remoteJamPolling) return;
-    remoteJamPolling = true;
-    try {
-      const result = await api(`/api/remote-jams/${remoteJamId}/state`);
-      const state = result.state;
-      const remotePlaylist = remotePlaylists.find(
-        (playlist) => playlist.id === remoteJamPlaylistId
-      );
-      if (state.current_track) {
-        const sourceTrackId = state.current_track.id;
-        const existing = currentTrack?.remote?.remote_jam_id === remoteJamId
-          && currentTrack.remote.source_track_id === sourceTrackId
-          ? currentTrack
-          : null;
-        if (existing) {
-          state.current_track = {
-            ...state.current_track,
-            id: existing.id,
-            stream_url: existing.stream_url,
-            cover_url: existing.cover_url,
-            remote: existing.remote
-          };
-        } else {
-          const grant = await api(
-            `/api/remote-playlists/${remoteJamPlaylistId}/tracks/${sourceTrackId}/stream-url`,
-            { method: "POST" }
-          );
-          state.current_track = {
-            ...state.current_track,
-            id: `remote-jam:${remoteJamId}:${sourceTrackId}`,
-            stream_url: grant.stream_url,
-            cover_url: null,
-            remote: {
-              remote_jam_id: remoteJamId,
-              playlist_id: remoteJamPlaylistId,
-              source_track_id: sourceTrackId,
-              playlist_name: remotePlaylist?.name || state.playlist_name
-            }
-          };
-        }
-      }
-      jamCode = state.code;
-      jamState = state;
-      jamError = "";
-      await applyJamPlayback(state);
-    } catch (cause) {
-      jamError = apiErrorMessage(cause);
-      const message = String(cause.message || "").toLowerCase();
-      if (["ended", "revoked", "not found", "no longer", "not paired"].some((part) => message.includes(part))) {
-        leaveJamLocal();
-        if (audio) audio.pause();
-        await loadRemoteJams();
-      }
-    } finally {
-      remoteJamPolling = false;
-    }
-  }
-
-  async function joinRemoteJam(invite) {
-    jamError = "";
-    try {
-      const result = await api(`/api/remote-jams/${invite.id}/join`, { method: "POST" });
-      remoteJamId = invite.id;
-      remoteJamPlaylistId = result.playlist_id;
-      const playlist = await api(`/api/remote-playlists/${result.playlist_id}`);
-      remoteJamPlaylistTracks = playlist.tracks || [];
-      jamCode = result.state.code;
-      jamState = result.state;
-      localStorage.removeItem("auralith_jam");
-      localStorage.setItem("auralith_remote_jam", String(invite.id));
-      connectJamSocket();
-      await refreshRemoteJam();
-      await loadRemoteJams();
-    } catch (cause) {
-      jamError = apiErrorMessage(cause);
-      await loadRemoteJams();
-      leaveJamLocal();
-    }
-  }
-
-  async function inviteRemoteJam() {
-    if (!jamCode || !jamInvitePlaylistId || !jamInviteFriendKey) return;
-    jamInviteStatus = "";
-    try {
-      const [instanceId, remoteKey] = jamInviteFriendKey.split("|");
-      const friend = jamRemoteFriends.find(
-        (item) => item.instance_id === instanceId && item.key === remoteKey
-      );
-      if (!friend) throw new Error("Elige un amigo remoto válido.");
-      await api(`/api/jams/${jamCode}/federate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          instance_id: instanceId,
-          remote_key: remoteKey,
-          playlist_id: Number(jamInvitePlaylistId)
-        })
-      });
-      jamInviteStatus = `Invitación enviada a ${friend.display_name || friend.username}.`;
-      jamInviteFriendKey = "";
-    } catch (cause) {
-      jamInviteStatus = apiErrorMessage(cause);
-    }
-  }
-
   async function applyJamPlayback(state) {
     const track = state?.current_track;
     if (!track) {
@@ -1863,132 +1692,6 @@
     } else if (!audio.paused) {
       audio.pause();
     }
-  }
-
-  async function createJam() {
-    jamError = "";
-    try {
-      const result = await api("/api/jams", { method: "POST" });
-      jamCode = result.code;
-      localStorage.setItem("auralith_jam", result.code);
-      jamState = result.state;
-      connectJamSocket();
-    } catch (cause) {
-      jamError = cause.message;
-    }
-  }
-
-  async function joinJam() {
-    const code = jamJoinCode.trim().toUpperCase();
-    if (!code) return;
-    jamError = "";
-    try {
-      const result = await api("/api/jams/join", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code })
-      });
-      jamCode = result.code;
-      localStorage.setItem("auralith_jam", result.code);
-      jamJoinCode = "";
-      jamState = result.state;
-      connectJamSocket();
-      applyJamPlayback(result.state);
-    } catch (cause) {
-      jamError = cause.message;
-    }
-  }
-
-  async function jamControl(action, extra = {}) {
-    if (!jamCode) return;
-    try {
-      const payload = { action, ...extra };
-      if (remoteJamId && payload.expected_track_id && currentTrack?.remote?.remote_jam_id) {
-        payload.expected_track_id = currentTrack.remote.source_track_id;
-      }
-      const path = remoteJamId
-        ? `/api/remote-jams/${remoteJamId}/control`
-        : `/api/jams/${jamCode}/control`;
-      await api(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-    } catch (cause) {
-      jamError = cause.message;
-    }
-  }
-
-  async function jamQueueTrack(track, front = false) {
-    if (!jamCode) return false;
-    try {
-      const path = remoteJamId
-        ? `/api/remote-jams/${remoteJamId}/control`
-        : `/api/jams/${jamCode}/queue`;
-      await api(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(remoteJamId
-          ? { action: "queue", track_id: track.id, front }
-          : { track_id: track.id, front })
-      });
-      return true;
-    } catch (cause) {
-      jamError = cause.message;
-      return false;
-    }
-  }
-
-  async function jamMoveQueueItem(item, direction) {
-    if (!jamCode) return;
-    try {
-      if (remoteJamId) {
-        await api(`/api/remote-jams/${remoteJamId}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "move", item_id: item.id, direction })
-        });
-      } else {
-        await api(`/api/jams/${jamCode}/queue/${item.id}/move`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ direction })
-        });
-      }
-    } catch (cause) {
-      jamError = cause.message;
-    }
-  }
-
-  async function jamRemoveQueueItem(item) {
-    if (!jamCode) return;
-    try {
-      if (remoteJamId) {
-        await api(`/api/remote-jams/${remoteJamId}/control`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "remove", item_id: item.id })
-        });
-      } else {
-        await api(`/api/jams/${jamCode}/queue/${item.id}`, { method: "DELETE" });
-      }
-    } catch (cause) {
-      jamError = cause.message;
-    }
-  }
-
-  async function endJam() {
-    if (!jamCode) return;
-    if (remoteJamId) {
-      await leaveJam();
-      return;
-    }
-    try {
-      await api(`/api/jams/${jamCode}/end`, { method: "POST" });
-    } catch (cause) {
-      jamError = cause.message;
-    }
-    leaveJam();
   }
 
   async function downloadBackup() {
