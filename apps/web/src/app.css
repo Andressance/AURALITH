@@ -3852,6 +3852,14 @@ body { background: var(--bg); }
   .playlist-search-empty { padding: 22px 12px; font-size: 13px; }
 }
 
+/* Discovery shelves ------------------------------------------------------- */
+.discovery-shelves { display: grid; gap: 14px; margin: 6px 0 18px; }
+.discovery-shelf h3 { margin: 0 0 4px; font-size: 16px; letter-spacing: -0.01em; }
+@media (max-width: 760px) {
+  .discovery-shelves { gap: 10px; }
+  .discovery-shelf h3 { font-size: 15px; }
+}
+
 /* Lyrics ------------------------------------------------------------------ */
 .np-lyrics {
   flex: 1;

@@ -6,6 +6,7 @@
   import ArtistPage from "./components/ArtistPage.svelte";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import ContinueListening from "./components/ContinueListening.svelte";
+  import DiscoveryShelves from "./components/DiscoveryShelves.svelte";
   import { loadPlayerState, restoreQueue, savePlayerState } from "./lib/playerState.js";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -134,6 +135,8 @@
   let lyricsText = null;
   let lyricsState = "idle";
   let lyricsTrackId = null;
+  let discoveryRecent = [];
+  let discoveryForYou = [];
   // Save once per five seconds of playback instead of on every timeupdate.
   $: playbackProgressBucket = Math.floor(progress / 5);
   $: if (authenticated && currentTrack) {
@@ -181,6 +184,17 @@
     const request = confirmRequest;
     confirmRequest = null;
     request?.resolve(result);
+  }
+
+  async function loadDiscovery() {
+    try {
+      const result = await api("/api/stats/discovery");
+      discoveryRecent = result?.recent || [];
+      discoveryForYou = result?.for_you || [];
+    } catch {
+      discoveryRecent = [];
+      discoveryForYou = [];
+    }
   }
 
   async function loadLyricsFor(track) {
@@ -519,6 +533,7 @@
       loadRemoteItems(),
       loadOfflineDownloads(),
       loadRemoteJams(),
+      loadDiscovery(),
     ]);
     restoreSavedPlayerState();
     if (profile.role === "owner") {
@@ -3546,6 +3561,17 @@
           onDragEnd={endTrackDrag}
         />
       {:else if activeView === "library"}
+        {#if discoveryRecent.length || discoveryForYou.length}
+          <DiscoveryShelves
+            recent={discoveryRecent}
+            forYou={discoveryForYou}
+            {currentTrack}
+            {isPlaying}
+            onPlayTrack={playTrack}
+            onEnqueue={enqueueTrack}
+            onShare={(track) => openItemShare({ kind: "track", track_id: track.id, name: track.title })}
+          />
+        {/if}
         {#if resumeState}
           <ContinueListening resume={resumeState} onResume={resumeListening} onDismiss={dismissResume} />
         {/if}
