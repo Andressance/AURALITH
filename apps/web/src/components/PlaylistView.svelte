@@ -138,7 +138,12 @@
       ondragend={onDragEnd}
     >
       <span class="track-index">{playlistTracks.indexOf(track) + 1}</span>
-      <button class="track-play" onclick={() => onPlayTrack(track)}>{currentTrack?.id === track.id && isPlaying ? "Ⅱ" : "▶"}</button>
+      <button
+        class="track-play"
+        onclick={() => onPlayTrack(track)}
+        aria-label={`${currentTrack?.id === track.id && isPlaying ? "Pausar" : "Reproducir"} ${text(track.title, "canción sin título")}`}
+        title={currentTrack?.id === track.id && isPlaying ? "Pausar" : "Reproducir"}
+      >{currentTrack?.id === track.id && isPlaying ? "Ⅱ" : "▶"}</button>
       <div>
         <strong>{text(track.title, "Canción sin título")}</strong>
         <button class="track-artist" onclick={() => onOpenArtist(track.artist)} title={`Ver ${text(track.artist, "Artista desconocido")}`}>{text(track.artist, "Artista desconocido")}</button>
@@ -155,7 +160,7 @@
         title="Me gusta"
       >{feedbackKey === `favorite:${track.id}` ? "✓" : "♥"}</button>
       {#if selectedPlaylist.role !== "viewer"}
-        <button class="row-action" onclick={() => onRemove(track)} title="Quitar">×</button>
+        <button class="row-action" onclick={() => onRemove(track)} title="Quitar" aria-label={`Quitar ${text(track.title, "canción")} de la playlist`}>×</button>
       {/if}
     </article>
   {/each}

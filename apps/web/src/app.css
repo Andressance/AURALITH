@@ -3851,3 +3851,164 @@ body { background: var(--bg); }
   .playlist-search input { min-height: 40px; font-size: 14px; }
   .playlist-search-empty { padding: 22px 12px; font-size: 13px; }
 }
+
+/* Confirm dialog --------------------------------------------------------- */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  background: rgba(5, 4, 10, 0.66);
+}
+.confirm-dialog {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+.confirm-dialog h2 { margin: 0; font-size: 19px; line-height: 1.2; }
+.confirm-dialog p { margin: 0; color: var(--ink-soft); font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.confirm-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+.confirm-actions button {
+  min-height: 44px;
+  min-width: 96px;
+  padding: 10px 18px;
+  border: 0;
+  border-radius: 999px;
+  font-weight: 800;
+}
+.confirm-cancel { background: var(--surface-3); color: var(--ink-soft); }
+.confirm-accept { color: #fff; }
+.confirm-danger { background: var(--danger); }
+.confirm-primary { background: var(--brand-500); }
+
+/* Mobile touch targets --------------------------------------------------- */
+@media (max-width: 760px) {
+  :root { --mobile-player-height: 136px; }
+  body { overflow-x: clip; }
+  .sidebar { padding-top: calc(12px + env(safe-area-inset-top)); }
+  .main-panel { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+
+  /* Player: controls and timeline get their own rows, every button is 44 px. */
+  .app-shell.player-visible { grid-template-rows: minmax(0, 1fr) auto; }
+  .player {
+    grid-template-columns: minmax(0, 1fr) 44px;
+    grid-template-rows: auto auto;
+    gap: 2px 8px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  }
+  .now-playing { grid-column: 1; grid-row: 1; min-height: 44px; }
+  .now-playing-open { flex: 1; min-width: 0; min-height: 44px; }
+  .now-playing-expand { width: 44px; height: 44px; }
+  .player-center {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: grid;
+    gap: 2px;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: center;
+  }
+  .player-controls { grid-template-columns: repeat(6, 44px); gap: 0; justify-content: center; }
+  .player-controls button,
+  .player-controls .player-toggle { width: 44px; height: 44px; }
+  .timeline { grid-template-columns: 36px minmax(0, 1fr) 36px; gap: 4px; }
+  .timeline input[type="range"] { height: 44px; }
+  .volume { display: none; }
+
+  /* Floating panels sit above the taller player and the home indicator. */
+  .queue-panel,
+  .upload-panel,
+  .mobile-playlist-sheet,
+  .playlist-picker.player-visible,
+  .selection-bar.player-visible { bottom: calc(var(--mobile-player-height) + 4px + env(safe-area-inset-bottom)); }
+  .upload-panel { max-height: 52vh; }
+  .queue-panel { max-height: min(58vh, 440px); }
+  .mobile-profile-button {
+    width: 44px;
+    height: 44px;
+    left: 7px;
+    bottom: calc(var(--mobile-player-height) + 8px + env(safe-area-inset-bottom));
+  }
+  .profile-actions { bottom: calc(var(--mobile-player-height) + 8px + env(safe-area-inset-bottom)); }
+  .selection-bar button { min-height: 44px; }
+
+  /* Playlist search inside the page. */
+  .playlist-search { min-height: 48px; padding: 0 4px 0 10px; }
+  .playlist-search input { min-height: 46px; font-size: 16px; }
+  .playlist-search-clear { width: 44px; height: 44px; }
+
+  /* Playlist rows: play and title on top, actions below with 44 px targets. */
+  .playlist-tracks article {
+    grid-template-columns: 44px minmax(0, 1fr) repeat(4, 44px);
+    grid-template-rows: auto auto;
+    column-gap: 4px;
+    row-gap: 2px;
+    padding: 6px 6px 2px;
+  }
+  .playlist-tracks article > .track-index { display: none; }
+  .playlist-tracks article > .track-play {
+    grid-column: 1;
+    grid-row: 1;
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    font-size: 16px;
+  }
+  .playlist-tracks article > div { grid-column: 2 / -1; grid-row: 1; min-width: 0; }
+  .playlist-tracks article > .row-action {
+    grid-row: 2;
+    width: 44px;
+    height: 44px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    font-size: 17px;
+  }
+  .playlist-tracks article > .row-action:hover { background: rgba(181, 138, 255, 0.14); }
+  .track-artist { min-height: 28px; padding: 0; text-align: left; }
+
+  /* Queue panel. */
+  .queue-item { grid-template-columns: 0 minmax(0, 1fr) auto; }
+  .queue-position { display: none; }
+  .queue-item-actions { gap: 0; }
+  .queue-item-actions button,
+  .queue-search-results article > button { width: 44px; height: 44px; font-size: 18px; }
+  .queue-heading button { min-width: 44px; min-height: 44px; }
+  .queue-heading .queue-clear { padding: 6px 12px; }
+  .queue-item .queue-track { min-height: 44px; }
+  .queue-add input { min-height: 44px; font-size: 16px; }
+
+  /* Songs, album lists and library cards. */
+  .song-list article { grid-template-columns: 44px minmax(0, 1fr) 44px 44px; gap: 6px; padding: 6px; }
+  .song-index, .song-duration { display: none; }
+  .song-cover { width: 44px; height: 44px; }
+  .song-action { width: 44px; height: 44px; }
+  .track-actions { display: flex; flex-wrap: wrap; gap: 2px; opacity: 1; }
+  .track-actions button { width: 44px; height: 44px; font-size: 15px; }
+  .track-artist { min-height: 32px; }
+
+  /* Full-screen player. */
+  .np-sheet {
+    padding: calc(10px + env(safe-area-inset-top)) 14px calc(14px + env(safe-area-inset-bottom));
+  }
+  .np-icon, .np-favorite { width: 44px; height: 44px; }
+  .np-control { width: 48px; height: 48px; }
+  .np-controls { gap: 2px; }
+  .np-timeline input { height: 44px; }
+  .np-artist { min-height: 32px; display: flex; align-items: center; }
+  .np-artist-card { min-height: 56px; }
+
+  /* Forms, login and small buttons. */
+  .login-shell button, .login-shell input { min-height: 46px; font-size: 16px; }
+  .playlist-create input { min-height: 44px; font-size: 16px; }
+  .friends-actions button, .share-friends button, .remote-profile-visibility button { min-height: 44px; }
+  .row-action, .track-play, .nav-item { min-width: 44px; min-height: 44px; }
+}

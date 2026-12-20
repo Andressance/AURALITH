@@ -4,6 +4,7 @@
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
   import { addToQueue, nextQueueIndex } from "./lib/queue.js";
   import ArtistPage from "./components/ArtistPage.svelte";
+  import ConfirmDialog from "./components/ConfirmDialog.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
   import ItemSharePanel from "./components/ItemSharePanel.svelte";
@@ -150,6 +151,20 @@
     ? searchLibrary(tracks, searchQuery, artistIndex)
     : { artists: [], albums: [], tracks: [] };
   $: federatedTrackGroups = groupFederatedTracks(searchResults.tracks, remoteSearchMatches);
+
+  // Replacements for window.confirm: the dialog is our own, big enough to tap
+  // on phones, and keeps keyboard focus inside until the user answers.
+  let confirmRequest = null;
+  function askConfirm(message, confirmLabel = "Aceptar", danger = true) {
+    return new Promise((resolve) => {
+      confirmRequest = { message, confirmLabel, danger, resolve };
+    });
+  }
+  function resolveConfirm(result) {
+    const request = confirmRequest;
+    confirmRequest = null;
+    request?.resolve(result);
+  }
 
   function clearRemoteSearch() {
     clearTimeout(remoteSearchTimer);
@@ -584,7 +599,7 @@
     if (
       federationBusy ||
       !instanceId ||
-      !window.confirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.")
+      !(await askConfirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.", "Bloquear"))
     ) return;
     federationBusy = true;
     federationStatus = "";
@@ -723,7 +738,7 @@
         row.user.instance_id === friend.user.instance_id
     );
     if (!share || friendsBusy) return;
-    if (!window.confirm(`¿Dejar de compartir tu biblioteca con ${friend.user.display_name}?`)) return;
+    if (!(await askConfirm(`¿Dejar de compartir tu biblioteca con ${friend.user.display_name}?`, "Dejar de compartir"))) return;
     friendsBusy = true;
     friendsStatus = "";
     try {
@@ -782,12 +797,12 @@
   const unblockRemoteFriend = (row) => friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "DELETE" }, `${row.user.display_name} ya no está bloqueado.`);
 
   async function removeRemoteFriend(row) {
-    if (!window.confirm(`¿Quitar a ${row.user.display_name} de tus amigos?`)) return;
+    if (!(await askConfirm(`¿Quitar a ${row.user.display_name} de tus amigos?`, "Quitar"))) return;
     await friendAction(`/api/friends/remote/${row.request_id}`, { method: "DELETE" }, `${row.user.display_name} ya no es tu amigo.`);
   }
 
   async function blockRemoteFriend(row) {
-    if (!window.confirm(`¿Bloquear a ${row.user.display_name}? No podréis enviaros solicitudes.`)) return;
+    if (!(await askConfirm(`¿Bloquear a ${row.user.display_name}? No podréis enviaros solicitudes.`, "Bloquear"))) return;
     await friendAction(`/api/friends/remote/${row.request_id}/block`, { method: "POST" }, `${row.user.display_name} está bloqueado.`);
   }
 
@@ -834,12 +849,12 @@
   }
 
   async function removeFriend(account) {
-    if (!window.confirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`)) return;
+    if (!(await askConfirm(`¿Quitar a ${account.display_name} de tus amigos? Las playlists que ya compartiste se mantienen.`, "Quitar"))) return;
     await friendAction(`/api/friends/${account.id}`, { method: "DELETE" }, `${account.display_name} ya no es tu amigo.`);
   }
 
   async function blockFriend(account) {
-    if (!window.confirm(`¿Bloquear a ${account.display_name}? No podréis enviaros solicitudes ni ver las playlists compartidas de la otra persona.`)) return;
+    if (!(await askConfirm(`¿Bloquear a ${account.display_name}? No podréis enviaros solicitudes ni ver las playlists compartidas de la otra persona.`, "Bloquear"))) return;
     await friendAction(`/api/friends/${account.id}/block`, { method: "POST" }, `${account.display_name} está bloqueado.`);
   }
 
@@ -1942,7 +1957,7 @@
   }
 
   async function deleteGuest(account) {
-    if (!window.confirm(`¿Eliminar la cuenta de ${account.display_name}? Se borrarán también sus canciones y playlists.`)) return;
+    if (!(await askConfirm(`¿Eliminar la cuenta de ${account.display_name}? Se borrarán también sus canciones y playlists.`, "Eliminar cuenta"))) return;
     await api(`/api/owner/users/${account.id}`, { method: "DELETE" });
     await loadOwnerUsers();
   }
@@ -2486,7 +2501,7 @@
     if (historyBusy) return;
     const scope = days ? `las escuchas de hace más de ${days} días` : "todo el historial de escucha";
     // Deleting plays rewrites the stats and the wrapped summary, so confirm first.
-    if (!window.confirm(`Se borrarán ${scope}. No se puede deshacer.`)) return;
+    if (!(await askConfirm(`Se borrarán ${scope}. No se puede deshacer.`, "Borrar historial"))) return;
     historyBusy = true;
     historyStatus = "";
     try {
@@ -3588,6 +3603,14 @@
         onMove={moveQueuedTrack}
         onClear={clearPlaybackQueue}
         onEnqueue={enqueueTrack}
+      />
+    {/if}
+    {#if confirmRequest}
+      <ConfirmDialog
+        message={confirmRequest.message}
+        confirmLabel={confirmRequest.confirmLabel}
+        danger={confirmRequest.danger}
+        onResolve={resolveConfirm}
       />
     {/if}
   </div>
