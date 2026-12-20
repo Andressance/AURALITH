@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { API_BASE, apiErrorMessage, assetUrl, text } from "./lib/format.js";
   import { artistKeyForName, artistName, buildArtistIndex, groupFederatedTracks, searchLibrary } from "./lib/library.js";
+  import { createFederation } from "./lib/federation.js";
   import ArtistPage from "./components/ArtistPage.svelte";
   import DashboardPage from "./components/DashboardPage.svelte";
   import DevicesPanel from "./components/DevicesPanel.svelte";
@@ -254,6 +255,28 @@
   let federationStatus = "";
   let federationSecret = "";
   let federationUrl = "";
+  const federation = createFederation({
+    api,
+    askConfirm: async (message) => window.confirm(message),
+    getSettings: () => federationSettings,
+    setSettings: (value) => { federationSettings = value; },
+    getBusy: () => federationBusy,
+    setBusy: (value) => { federationBusy = value; },
+    setStatus: (value) => { federationStatus = value; },
+    setSecret: (value) => { federationSecret = value; },
+    getUrl: () => federationUrl,
+    setUrl: (value) => { federationUrl = value; }
+  });
+  const loadFederationSettings = () => federation.loadSettings();
+  const changeFederationOutboxPage = (offset) => federation.changeOutboxPage(offset);
+  const retryFederationDelivery = (deliveryId) => federation.retryDelivery(deliveryId);
+  const changeFederationMode = (mode) => federation.changeMode(mode);
+  const addFederationInstance = () => federation.addInstance();
+  const acceptFederationRequest = (id) => federation.answerRequest(id, true);
+  const rejectFederationRequest = (id) => federation.answerRequest(id, false);
+  const blockFederationInstance = (instanceId) => federation.blockInstance(instanceId);
+  const unblockFederationInstance = (instanceId) => federation.unblockInstance(instanceId);
+  const removeFederationInstance = (instanceId) => federation.removeInstance(instanceId);
   let friends = null;
   let friendsBusy = false;
   let friendsStatus = "";
@@ -444,193 +467,6 @@
       storageStatus = cause.message;
     } finally {
       storageBusy = false;
-    }
-  }
-
-  async function loadFederationSettings() {
-    try {
-      federationSettings = await api("/api/federation");
-    } catch {
-      // An instance without the federation tables hides the section.
-      federationSettings = null;
-    }
-  }
-
-  async function loadFederationOutbox(offset = 0) {
-    const page = await api(`/api/federation/outbox?offset=${offset}&limit=10`);
-    if (federationSettings) {
-      federationSettings = {
-        ...federationSettings,
-        outbox: { ...federationSettings.outbox, ...page }
-      };
-    }
-  }
-
-  async function changeFederationOutboxPage(offset) {
-    if (federationBusy) return;
-    federationBusy = true;
-    try {
-      await loadFederationOutbox(offset);
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function retryFederationDelivery(deliveryId) {
-    if (federationBusy || !deliveryId) return;
-    federationBusy = true;
-    federationStatus = "";
-    try {
-      const result = await api(
-        `/api/federation/outbox/${encodeURIComponent(deliveryId)}/retry`,
-        { method: "POST" }
-      );
-      federationStatus = `Reintento iniciado: ${result.scheduled} entrega(s) de esa instancia.`;
-      await loadFederationOutbox(federationSettings?.outbox?.offset || 0);
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function changeFederationMode(mode) {
-    if (federationBusy || !federationSettings || federationSettings.mode === mode) return;
-    federationBusy = true;
-    federationStatus = "";
-    federationSecret = "";
-    try {
-      federationSettings = await api("/api/federation/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode })
-      });
-      federationStatus =
-        mode === "federated"
-          ? "Guardado: la instancia ya se anuncia y acepta peticiones firmadas."
-          : "Guardado: la instancia es privada y no responde a nadie. Las instancias emparejadas quedan guardadas.";
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function addFederationInstance() {
-    const url = federationUrl.trim();
-    if (federationBusy || !url) return;
-    federationBusy = true;
-    federationStatus = "";
-    federationSecret = "";
-    try {
-      const instance = await api("/api/federation/instances", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url })
-      });
-      federationUrl = "";
-      federationSecret = instance.secret || "";
-      federationSettings = await api("/api/federation");
-      if (federationSecret) {
-        federationStatus = "Emparejamiento creado. Copia el secreto ahora: no se vuelve a mostrar.";
-      } else if (instance.pairing?.paired) {
-        federationStatus = "Emparejadas: las dos instancias ya se reconocen.";
-      } else if (instance.pairing?.pending) {
-        federationStatus = "Solicitud enviada. La otra instancia tiene que aceptarla desde su perfil.";
-      } else {
-        federationStatus = "Instancia actualizada. El emparejamiento automático no se completó.";
-      }
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function answerFederationRequest(instanceId, accept) {
-    if (federationBusy || !instanceId) return;
-    federationBusy = true;
-    federationStatus = "";
-    try {
-      if (accept) {
-        const instance = await api(
-          `/api/federation/requests/${encodeURIComponent(instanceId)}/accept`,
-          { method: "POST" }
-        );
-        federationStatus = instance.verified
-          ? "Emparejamiento aceptado: las dos instancias ya pueden hablar."
-          : "Emparejamiento guardado, pero la otra instancia no respondió todavía.";
-      } else {
-        await api(`/api/federation/requests/${encodeURIComponent(instanceId)}`, {
-          method: "DELETE"
-        });
-        federationStatus = "Solicitud de emparejamiento rechazada.";
-      }
-      federationSettings = await api("/api/federation");
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  const acceptFederationRequest = (id) => answerFederationRequest(id, true);
-  const rejectFederationRequest = (id) => answerFederationRequest(id, false);
-
-  async function blockFederationInstance(instanceId) {
-    if (
-      federationBusy ||
-      !instanceId ||
-      !window.confirm("¿Bloquear esta instancia? Se desemparejará y se eliminarán amistades, recursos compartidos y permisos.")
-    ) return;
-    federationBusy = true;
-    federationStatus = "";
-    federationSecret = "";
-    try {
-      await api(`/api/federation/instances/${encodeURIComponent(instanceId)}/block`, {
-        method: "POST"
-      });
-      federationSettings = await api("/api/federation");
-      federationStatus = "Instancia bloqueada y sus datos federados eliminados.";
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function unblockFederationInstance(instanceId) {
-    if (federationBusy || !instanceId) return;
-    federationBusy = true;
-    federationStatus = "";
-    try {
-      await api(`/api/federation/blocked/${encodeURIComponent(instanceId)}`, {
-        method: "DELETE"
-      });
-      federationSettings = await api("/api/federation");
-      federationStatus = "Instancia desbloqueada; podrá volver a solicitar emparejamiento.";
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
-    }
-  }
-
-  async function removeFederationInstance(instanceId) {
-    if (federationBusy || !instanceId) return;
-    federationBusy = true;
-    federationStatus = "";
-    federationSecret = "";
-    try {
-      await api(`/api/federation/instances/${encodeURIComponent(instanceId)}`, { method: "DELETE" });
-      federationSettings = await api("/api/federation");
-      federationStatus = "Instancia eliminada.";
-    } catch (cause) {
-      federationStatus = cause.message;
-    } finally {
-      federationBusy = false;
     }
   }
 
